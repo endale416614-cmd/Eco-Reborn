@@ -258,7 +258,7 @@ impl Connection {
             // The reference receives this notification without sending a reply.
             // 2017 emulator notes list level, EXP and job among the packets sent once the map
             // has finished loading (13C7); without them the client shows level 0.
-            // shortcut: level 1 novice until saved progress is read (restoration plan phase 0).
+            // TODO: level 1 novice until saved progress is read (restoration plan phase 0).
             0x13c7 if self.role == ServerRole::Map && self.character.is_some() => self
                 .send_packets(&[
                     crate::map::player_level(1, 1, 0, 0),
@@ -589,7 +589,7 @@ impl Connection {
         if !terrain.passable(tile_x as u8, tile_y as u8) {
             return Err(invalid("movement destination is blocked"));
         }
-        // shortcut: destination tiles only; swept collision and speed enforcement need map simulation.
+        // TODO: destination tiles only; swept collision and speed enforcement need map simulation.
         let mut reply = crate::map::PLAYER_ACTOR_ID.to_be_bytes().to_vec();
         reply.extend_from_slice(payload);
         let character = self.character.as_mut().unwrap();
@@ -614,7 +614,7 @@ impl Connection {
         }
         let at = |i: usize| u16::from_be_bytes([payload[1 + i * 2], payload[2 + i * 2]]);
         let race = self.character.as_ref().map_or(0, |c| c.race);
-        // shortcut: level 1 novice until saved progress is read (restoration plan phase 0).
+        // TODO: level 1 novice until saved progress is read (restoration plan phase 0).
         let derived = crate::stats::derive(&crate::stats::CharacterBasics {
             race,
             level: 1,
@@ -669,7 +669,7 @@ impl Connection {
                     "Freebies OFF."
                 })]
             }
-            // shortcut: no monster system yet (restoration plan phase 2).
+            // TODO: no monster system yet (restoration plan phase 2).
             Some(Ok(Command::KillAll)) => {
                 vec![system("No monsters are spawned on this map yet.")]
             }
@@ -940,7 +940,7 @@ fn character_selection(chars: &[Character]) -> Vec<u8> {
     field!(|c: Option<&Character>, o: &mut Vec<u8>| o
         .extend_from_slice(&c.map_or(0, |c| c.map_id).to_be_bytes()));
     for _ in 0..2 {
-        // shortcut: level 1 until saved progress is read, as in the map server's 023A.
+        // TODO: level 1 until saved progress is read, as in the map server's 023A.
         field!(|c: Option<&Character>, o: &mut Vec<u8>| o.push(u8::from(c.is_some())));
     } // base/job1 levels
     field!(|c: Option<&Character>, o: &mut Vec<u8>| o

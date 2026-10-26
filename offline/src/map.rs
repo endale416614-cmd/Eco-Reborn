@@ -12,7 +12,7 @@ use std::io;
 
 /// This single-player map session reserves the source allocator's first PC actor ID.
 /// It is intentionally separate from the durable local character primary key.
-// shortcut: one player per map view; replace with a shared actor registry before co-op/multiple players.
+// TODO: one player per map view; replace with a shared actor registry before co-op/multiple players.
 pub(crate) const PLAYER_ACTOR_ID: u32 = 16;
 
 pub fn bootstrap(character: &Character) -> io::Result<Vec<Vec<u8>>> {
@@ -137,7 +137,7 @@ pub fn logout(result: u8) -> Vec<u8> {
 
 /// SagaECO's reply for an event with no loaded script: open the event, show one
 /// NPC message with the talk motion (131), then close the message and event.
-// shortcut: every NPC and portal event gets this notice until event content is ported.
+// TODO: every NPC and portal event gets this notice until event content is ported.
 pub fn event_unavailable(event_id: u32) -> Vec<Vec<u8>> {
     let mut current = event_id.to_be_bytes().to_vec();
     current.extend_from_slice(&[0; 4]);
@@ -210,7 +210,7 @@ fn initial_stats(race: u8) -> io::Result<InitialStats> {
 /// Equipment image IDs (client item tables, third column) of the SagaLogin.xml starter
 /// clothes, in CharaEquipment slot order: head, head acc., face, face acc., chest acc.,
 /// top, bottom, back, right, left, shoes, socks, pet, effect.
-// shortcut: appearance only until the inventory system sends real equipped items (phase 0).
+// TODO: appearance only until the inventory system sends real equipped items (phase 0).
 pub(crate) fn starter_appearance(race: u8, sex: u8) -> [u32; 14] {
     // (face accessory, top, bottom, shoes); sex 0 = male, 1 = female.
     let (face_acce, top, bottom, shoes) = match (race, sex) {

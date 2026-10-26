@@ -3,7 +3,7 @@
 //! Toggles last for the map session; a relog turns them off again.
 
 /// Arrival tiles used when a player asks to be unstuck, per map (map ID, x, y).
-// shortcut: only the loaded maps; "nearest town" needs the warp table and map changes (plan phase 0).
+// TODO: only the loaded maps; "nearest town" needs the warp table and map changes (plan phase 0).
 pub const SAFE_POINTS: [(u32, u8, u8); 2] = [
     (10_023_000, 130, 139), // Up Town: SagaECO's return-warp arrival
     (20_013_003, 63, 58),   // GM test room entrance (P10000499)

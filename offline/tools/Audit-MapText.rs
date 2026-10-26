@@ -73,7 +73,7 @@ fn run() -> Result<String, ()> {
     Ok(format_report(&references, &autorun_stats, &overlap_stats))
 }
 
-// shortcut: accepts only the observed literal entry; broaden when another source-backed form is needed.
+// TODO: accepts only the observed literal entry; broaden when another source-backed form is needed.
 fn validate_configured_cp932(bytes: &[u8]) -> Result<(), ()> {
     const KEY: &[u8] = b"CLIENT_DATA_CODE_PAGE";
     const ENTRY: &[u8] = b"CLIENT_DATA_CODE_PAGE,\"932\"";
