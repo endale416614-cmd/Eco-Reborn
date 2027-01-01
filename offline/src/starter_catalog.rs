@@ -129,7 +129,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
+    use super::{validate, STARTER_ITEMS, STARTER_STATUS_FIELDS};
     use std::fs;
     use std::io;
     use std::path::PathBuf;
@@ -153,8 +153,22 @@ mod tests {
     }
 
     fn mutate_target(mutator: impl FnOnce(&mut Vec<String>)) -> io::Result<()> {
-        let original = fs::read_to_string(catalog_path()).expect("read supplied item catalog");
-        let mut lines = original.lines().map(str::to_owned).collect::<Vec<_>>();
+        // Synthetic parser fixture: only fields required by the validator are populated.
+        // Keep the separate supplied-catalog test for an authorized external reference.
+        let mut lines = STARTER_ITEMS
+            .iter()
+            .map(|(id, item_type, stock, durability)| {
+                let mut fields = vec![String::new(); 51];
+                fields[0] = id.to_string();
+                fields[4] = item_type.to_string();
+                fields[16] = u8::from(*stock).to_string();
+                fields[20] = durability.to_string();
+                for &field in STARTER_STATUS_FIELDS {
+                    fields[field] = "0".to_string();
+                }
+                fields.join(",")
+            })
+            .collect::<Vec<_>>();
         mutator(&mut lines);
         let path = temporary_catalog(&lines.join("\n"));
         let result = validate(&path);

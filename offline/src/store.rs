@@ -1575,8 +1575,8 @@ fn validate_reward_inventory_rows(transaction: &Transaction<'_>) -> io::Result<(
         }
         let progress=transaction.query_row("SELECT base_level,job_level,base_exp,job_exp,stats_points,skill_points,typeof(base_level),typeof(job_level),typeof(base_exp),typeof(job_exp),typeof(stats_points),typeof(skill_points) FROM character_novice_progress WHERE character_id=?1",[id],novice_progress_from_row).map_err(|_|reward_inventory_error())?;
         validate_novice_progress(progress).map_err(|_| reward_inventory_error())?;
-        let race: usize = row.get(7).map_err(|_| reward_inventory_error())?;
-        let sex: usize = row.get(8).map_err(|_| reward_inventory_error())?;
+        let race = usize::from(row.get::<_, u8>(7).map_err(|_| reward_inventory_error())?);
+        let sex = usize::from(row.get::<_, u8>(8).map_err(|_| reward_inventory_error())?);
         if starter_inventory_for_character(transaction, id as u32)?
             != expected_starter_rows(race, sex)
         {
@@ -2206,6 +2206,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn linked_sqlite_has_wal_page_size_security_fix() {
+        // RUSTSEC-2026-0459 is fixed in SQLite 3.54.0 and later. Check the
+        // actual linked implementation, not just the Cargo.lock version.
+        assert!(rusqlite::version_number() >= 3_054_000);
+    }
 
     struct TempDb {
         dir: std::path::PathBuf,

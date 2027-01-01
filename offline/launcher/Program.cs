@@ -44,6 +44,8 @@ namespace EcoRebornLauncher
         private const string StartedMarker = "ECO_LAUNCHER_CLIENT_STARTED";
         // Start-EcoReborn.ps1 exits with this when the firewall isolation rules are missing.
         internal const int IsolationMissingExitCode = 3;
+        internal const int IntegrityMissingExitCode = 4;
+        internal const int ElevatedLaunchExitCode = 5;
         private readonly string _root;
         private readonly Label _status;
         private readonly ProgressBar _progress;
@@ -192,7 +194,10 @@ namespace EcoRebornLauncher
                 Close();
                 return;
             }
-            FinishWithError(exitCode == IsolationMissingExitCode ? IsolationMessage(_root) : FailureMessage(_root));
+            FinishWithError(exitCode == ElevatedLaunchExitCode ?
+                "Start the game normally, not as Administrator. Only Repair Isolation needs UAC." :
+                exitCode == IntegrityMissingExitCode ? IntegrityMessage(_root) :
+                exitCode == IsolationMissingExitCode ? IsolationMessage(_root) : FailureMessage(_root));
         }
 
         private void FinishWithError(string message)
@@ -255,6 +260,13 @@ namespace EcoRebornLauncher
         internal static bool IsStartedMarker(string line)
         {
             return String.Equals(line, StartedMarker, StringComparison.Ordinal);
+        }
+
+        internal static string IntegrityMessage(string root)
+        {
+            return "Client integrity could not be verified. Do not run an unknown client or replace the baseline with its hashes. " +
+                "Read " + Path.Combine(root, "offline", "security", "README.md") +
+                " to establish an independently trusted reference, then verify the playable copy.";
         }
 
         internal static string FailureMessage(string root)

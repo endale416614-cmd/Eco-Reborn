@@ -29,10 +29,14 @@ if (Test-OfflineListenerTable -Listeners @([pscustomobject]@{ Address = [Net.IPA
 }
 $logPaths = foreach ($service in @('map', 'login', 'world')) { Get-OfflineServerLogPaths -ServiceName $service -SessionId ('a' * 32) }
 if ($logPaths.Count -ne 3 -or @($logPaths.Stdout | Sort-Object -Unique).Count -ne 3 -or
-    ($logPaths[0].Stdout -notmatch '\\map-a{32}\.out\.log$') -or ($logPaths[1].Stderr -notmatch '\\login-a{32}\.err\.log$')) {
+    ($logPaths[0].Stdout -notmatch '[\\/]map-a{32}\.out\.log$') -or ($logPaths[1].Stderr -notmatch '[\\/]login-a{32}\.err\.log$')) {
     throw 'Each service must have distinct session-scoped stdout/stderr files, matching report import paths.'
 }
 
+function Assert-OfflineStandardUser { }
+function Assert-OfflineRuntimePaths { }
+$script:IntegrityFails = $false
+function Confirm-OfflineClient { param($ClientInfo); if ($script:IntegrityFails) { throw 'Client integrity mismatch' } }
 $script:StartCount = 0
 $script:IsolationFails = $false
 $script:BlockedPort = 0
@@ -66,6 +70,7 @@ function Write-OfflineDiagnosticStage {
     $script:DiagnosticStages += [pscustomobject]@{ Stage = $Stage; Outcome = $Outcome; Category = $Category }
 }
 function Initialize-OfflineDirectories { }
+function Wait-OfflineMapIdle { }
 function Assert-OfflineFirewallIsolation { if ($script:IsolationFails) { throw 'mock isolation unavailable' } }
 function Test-OfflinePortAvailable {
     param([int] $Port)
@@ -115,6 +120,11 @@ function Start-OfflineChild {
     $script:LastClientProcess = $process
     $process
 }
+
+$script:IntegrityFails = $true
+try { Invoke-OfflineStart -ClientName 'eco_jp'; throw 'Expected rejection' } catch { if ($_.Exception.Message -ne 'Client integrity mismatch') { throw } }
+if ($script:StartCount -ne 0) { throw 'Integrity failure must block every process launch.' }
+$script:IntegrityFails = $false
 
 $script:RemoteEndpoint = $true
 $rejected = $false
