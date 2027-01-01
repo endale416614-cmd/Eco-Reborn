@@ -276,6 +276,227 @@ impl PartyState {
     }
 }
 
+/// Origin marker distinguishing synthetic technical-test portals from
+/// verified canonical ECO warps loaded from external `warp.csv` data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalOrigin {
+    SyntheticTechnicalTest,
+}
+
+/// Directed tile-to-tile portal definition (source-side model only; does not
+/// define or send unverified client warp packets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Portal {
+    pub id: u32,
+    pub origin: PortalOrigin,
+    pub from_map: u32,
+    pub from_x: u8,
+    pub from_y: u8,
+    pub to_map: u32,
+    pub to_x: u8,
+    pub to_y: u8,
+    pub to_direction: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalError {
+    DuplicateId,
+    DuplicateSourceTile,
+    MissingSourceMap,
+    MissingDestinationMap,
+    SourceOutOfBounds,
+    DestinationOutOfBounds,
+    SourceBlocked,
+    DestinationBlocked,
+    InvalidDirection,
+    SelfLoop,
+}
+
+/// Validated table of portals restricted to currently loaded maps.
+#[derive(Clone, Debug, Default)]
+pub struct PortalTable {
+    by_source: BTreeMap<(u32, u8, u8), Portal>,
+}
+
+impl PortalTable {
+    pub fn new(
+        portals: Vec<Portal>,
+        maps: &crate::terrain::Maps,
+    ) -> Result<Self, PortalError> {
+        let mut by_source = BTreeMap::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for portal in portals {
+            if !seen_ids.insert(portal.id) {
+                return Err(PortalError::DuplicateId);
+            }
+            if portal.to_direction >= 8 {
+                return Err(PortalError::InvalidDirection);
+            }
+            if portal.from_map == portal.to_map
+                && portal.from_x == portal.to_x
+                && portal.from_y == portal.to_y
+            {
+                return Err(PortalError::SelfLoop);
+            }
+            let src_terrain = maps
+                .get(portal.from_map)
+                .filter(|_| portal.from_map != 0)
+                .ok_or(PortalError::MissingSourceMap)?;
+            let dst_terrain = maps
+                .get(portal.to_map)
+                .filter(|_| portal.to_map != 0)
+                .ok_or(PortalError::MissingDestinationMap)?;
+            let (sw, sh) = src_terrain.dimensions();
+            if u16::from(portal.from_x) >= sw || u16::from(portal.from_y) >= sh {
+                return Err(PortalError::SourceOutOfBounds);
+            }
+            let (dw, dh) = dst_terrain.dimensions();
+            if u16::from(portal.to_x) >= dw || u16::from(portal.to_y) >= dh {
+                return Err(PortalError::DestinationOutOfBounds);
+            }
+            if !src_terrain.passable(portal.from_x, portal.from_y) {
+                return Err(PortalError::SourceBlocked);
+            }
+            if !dst_terrain.passable(portal.to_x, portal.to_y) {
+                return Err(PortalError::DestinationBlocked);
+            }
+            let key = (portal.from_map, portal.from_x, portal.from_y);
+            if by_source.insert(key, portal).is_some() {
+                return Err(PortalError::DuplicateSourceTile);
+            }
+        }
+        Ok(Self { by_source })
+    }
+
+    /// Synthetic bidirectional portals linking the two technical test maps
+    /// (`20013003` GM/start room <-> `10023000` Up Town hub).
+    /// Explicitly NOT canonical ECO story or `warp.csv` routes.
+    pub fn technical_test_portals(maps: &crate::terrain::Maps) -> Result<Self, PortalError> {
+        Self::new(
+            vec![
+                Portal {
+                    id: 900_001,
+                    origin: PortalOrigin::SyntheticTechnicalTest,
+                    from_map: 20_013_003,
+                    from_x: 63,
+                    from_y: 58,
+                    to_map: 10_023_000,
+                    to_x: 130,
+                    to_y: 139,
+                    to_direction: 4,
+                },
+                Portal {
+                    id: 900_002,
+                    origin: PortalOrigin::SyntheticTechnicalTest,
+                    from_map: 10_023_000,
+                    from_x: 130,
+                    from_y: 139,
+                    to_map: 20_013_003,
+                    to_x: 63,
+                    to_y: 58,
+                    to_direction: 0,
+                },
+            ],
+            maps,
+        )
+    }
+
+    pub fn lookup(&self, map_id: u32, x: u8, y: u8) -> Option<&Portal> {
+        self.by_source.get(&(map_id, x, y))
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_source.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_source.is_empty()
+    }
+}
+
+/// Maximum tile span allowed in a single swept movement step.
+pub const MAX_SWEPT_MOVE_STEPS: u16 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweptMoveError {
+    OutOfBounds,
+    StartBlocked,
+    DestinationBlocked,
+    ObstacleInPath,
+    DiagonalCornerBlocked,
+    PathTooLong,
+}
+
+/// Checks every tile along an integer Bresenham segment from `from` to `to`,
+/// rejecting out-of-bounds endpoints, blocked tiles, diagonal corner clipping,
+/// and paths exceeding `MAX_SWEPT_MOVE_STEPS`.
+///
+/// Source-side simulation helper only — NOT yet wired into live `protocol.rs`
+/// movement validation pending Phase 0A real-client pathing verification.
+pub fn validate_swept_move(
+    terrain: &crate::terrain::Terrain,
+    from: (u8, u8),
+    to: (u8, u8),
+) -> Result<(), SweptMoveError> {
+    let (width, height) = terrain.dimensions();
+    if u16::from(from.0) >= width
+        || u16::from(from.1) >= height
+        || u16::from(to.0) >= width
+        || u16::from(to.1) >= height
+    {
+        return Err(SweptMoveError::OutOfBounds);
+    }
+    let dx = i32::from(to.0).abs_diff(i32::from(from.0)) as u16;
+    let dy = i32::from(to.1).abs_diff(i32::from(from.1)) as u16;
+    if dx.max(dy) > MAX_SWEPT_MOVE_STEPS {
+        return Err(SweptMoveError::PathTooLong);
+    }
+    if !terrain.passable(from.0, from.1) {
+        return Err(SweptMoveError::StartBlocked);
+    }
+    if !terrain.passable(to.0, to.1) {
+        return Err(SweptMoveError::DestinationBlocked);
+    }
+    if from == to {
+        return Ok(());
+    }
+
+    let mut x = i32::from(from.0);
+    let mut y = i32::from(from.1);
+    let x1 = i32::from(to.0);
+    let y1 = i32::from(to.1);
+    let dx = (x1 - x).abs();
+    let dy = (y1 - y).abs();
+    let sx = if x < x1 { 1 } else { -1 };
+    let sy = if y < y1 { 1 } else { -1 };
+    let mut err = dx - dy;
+
+    while (x, y) != (x1, y1) {
+        let prev_x = x;
+        let prev_y = y;
+        let e2 = err * 2;
+        if e2 >= -dy {
+            err -= dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+        if x != prev_x && y != prev_y {
+            if !terrain.passable(x as u8, prev_y as u8)
+                || !terrain.passable(prev_x as u8, y as u8)
+            {
+                return Err(SweptMoveError::DiagonalCornerBlocked);
+            }
+        }
+        if (x, y) != (x1, y1) && !terrain.passable(x as u8, y as u8) {
+            return Err(SweptMoveError::ObstacleInPath);
+        }
+    }
+    Ok(())
+}
+
 /// Fixed-timestep map simulation core (source-side foundation).
 pub struct Simulation {
     tick_count: u64,
@@ -505,5 +726,172 @@ mod tests {
         assert!(sim.party.is_none());
         assert!(sim.threats.is_empty());
         assert_eq!(sim.tick_count(), 2);
+    }
+
+    fn open_grid(map_id: u32, width: u16, height: u16) -> crate::terrain::Terrain {
+        crate::terrain::Terrain::from_walkable(
+            map_id,
+            width,
+            height,
+            vec![2u8; usize::from(width) * usize::from(height)],
+        )
+    }
+
+    #[test]
+    fn technical_test_portals_validate_real_extracted_maps() {
+        let maps = crate::terrain::Maps::load(&[
+            std::path::Path::new("data/20013003.map"),
+            std::path::Path::new("data/10023000.map"),
+        ])
+        .unwrap();
+        let table = PortalTable::technical_test_portals(&maps).unwrap();
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_empty());
+        let p1 = table.lookup(20_013_003, 63, 58).unwrap();
+        assert_eq!(p1.origin, PortalOrigin::SyntheticTechnicalTest);
+        assert_eq!((p1.to_map, p1.to_x, p1.to_y, p1.to_direction), (10_023_000, 130, 139, 4));
+        let p2 = table.lookup(10_023_000, 130, 139).unwrap();
+        assert_eq!(p2.origin, PortalOrigin::SyntheticTechnicalTest);
+        assert_eq!((p2.to_map, p2.to_x, p2.to_y, p2.to_direction), (20_013_003, 63, 58, 0));
+        assert!(table.lookup(10_023_000, 131, 139).is_none());
+    }
+
+    #[test]
+    fn portal_table_rejects_invalid_missing_oob_blocked_duplicate_and_self_loop() {
+        let mut t1_cells = vec![2u8; 16];
+        t1_cells[0] = 0; // (0,0) blocked
+        let mut t2_cells = vec![2u8; 16];
+        t2_cells[1] = 0; // (1,0) blocked
+        let mut maps = crate::terrain::Maps::default();
+        maps.insert(crate::terrain::Terrain::from_walkable(100, 4, 4, t1_cells))
+            .unwrap();
+        maps.insert(crate::terrain::Terrain::from_walkable(200, 4, 4, t2_cells))
+            .unwrap();
+
+        let base = Portal {
+            id: 1,
+            origin: PortalOrigin::SyntheticTechnicalTest,
+            from_map: 100,
+            from_x: 1,
+            from_y: 1,
+            to_map: 200,
+            to_x: 2,
+            to_y: 2,
+            to_direction: 0,
+        };
+        assert_eq!(
+            PortalTable::new(vec![base, base], &maps).unwrap_err(),
+            PortalError::DuplicateId
+        );
+        assert_eq!(
+            PortalTable::new(
+                vec![base, Portal { id: 2, to_x: 3, ..base }],
+                &maps
+            )
+            .unwrap_err(),
+            PortalError::DuplicateSourceTile
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { from_map: 999, ..base }], &maps).unwrap_err(),
+            PortalError::MissingSourceMap
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { to_map: 999, ..base }], &maps).unwrap_err(),
+            PortalError::MissingDestinationMap
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { from_x: 4, ..base }], &maps).unwrap_err(),
+            PortalError::SourceOutOfBounds
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { to_y: 4, ..base }], &maps).unwrap_err(),
+            PortalError::DestinationOutOfBounds
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { from_x: 0, from_y: 0, ..base }], &maps).unwrap_err(),
+            PortalError::SourceBlocked
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { to_x: 1, to_y: 0, ..base }], &maps).unwrap_err(),
+            PortalError::DestinationBlocked
+        );
+        assert_eq!(
+            PortalTable::new(vec![Portal { to_direction: 8, ..base }], &maps).unwrap_err(),
+            PortalError::InvalidDirection
+        );
+        assert_eq!(
+            PortalTable::new(
+                vec![Portal {
+                    to_map: 100,
+                    to_x: 1,
+                    to_y: 1,
+                    ..base
+                }],
+                &maps
+            )
+            .unwrap_err(),
+            PortalError::SelfLoop
+        );
+    }
+
+    #[test]
+    fn swept_move_rejects_tunneling_diagonal_corners_oob_and_long_paths() {
+        // Basic valid straight, zero-length, and diagonal moves.
+        let open = open_grid(1, 40, 40);
+        assert_eq!(validate_swept_move(&open, (2, 2), (2, 2)), Ok(()));
+        assert_eq!(validate_swept_move(&open, (2, 2), (8, 2)), Ok(()));
+        assert_eq!(validate_swept_move(&open, (2, 2), (6, 6)), Ok(()));
+        assert_eq!(
+            validate_swept_move(&open, (0, 0), (MAX_SWEPT_MOVE_STEPS as u8, 0)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_swept_move(&open, (0, 0), (MAX_SWEPT_MOVE_STEPS as u8 + 1, 0)),
+            Err(SweptMoveError::PathTooLong)
+        );
+        assert_eq!(
+            validate_swept_move(&open, (0, 0), (40, 0)),
+            Err(SweptMoveError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_swept_move(&open, (40, 0), (0, 0)),
+            Err(SweptMoveError::OutOfBounds)
+        );
+
+        // Straight wall blocks tunneling from (0,2) to (4,2).
+        let mut wall = vec![2u8; 6 * 6];
+        wall[2 * 6 + 2] = 0; // (2,2) blocked
+        let wall_map = crate::terrain::Terrain::from_walkable(2, 6, 6, wall);
+        assert_eq!(
+            validate_swept_move(&wall_map, (0, 2), (4, 2)),
+            Err(SweptMoveError::ObstacleInPath)
+        );
+        assert_eq!(
+            validate_swept_move(&wall_map, (2, 2), (3, 2)),
+            Err(SweptMoveError::StartBlocked)
+        );
+        assert_eq!(
+            validate_swept_move(&wall_map, (1, 2), (2, 2)),
+            Err(SweptMoveError::DestinationBlocked)
+        );
+
+        // Diagonal corner clipping: single corner blocked must fail.
+        let mut one_corner = vec![2u8; 4 * 4];
+        one_corner[0 * 4 + 1] = 0; // (1,0) blocked
+        let one_corner_map = crate::terrain::Terrain::from_walkable(3, 4, 4, one_corner);
+        assert_eq!(
+            validate_swept_move(&one_corner_map, (0, 0), (1, 1)),
+            Err(SweptMoveError::DiagonalCornerBlocked)
+        );
+
+        // Both orthogonal corners blocked must also fail.
+        let mut two_corners = vec![2u8; 4 * 4];
+        two_corners[0 * 4 + 1] = 0; // (1,0)
+        two_corners[1 * 4 + 0] = 0; // (0,1)
+        let two_corner_map = crate::terrain::Terrain::from_walkable(4, 4, 4, two_corners);
+        assert_eq!(
+            validate_swept_move(&two_corner_map, (0, 0), (1, 1)),
+            Err(SweptMoveError::DiagonalCornerBlocked)
+        );
     }
 }

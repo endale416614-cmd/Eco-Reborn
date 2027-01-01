@@ -56,6 +56,17 @@ impl Terrain {
         (self.width, self.height)
     }
 
+    #[cfg(test)]
+    pub fn from_walkable(map_id: u32, width: u16, height: u16, walkable: Vec<u8>) -> Self {
+        assert_eq!(walkable.len(), usize::from(width) * usize::from(height));
+        Self {
+            map_id,
+            width,
+            height,
+            walkable,
+        }
+    }
+
     fn parse(bytes: &[u8]) -> io::Result<Self> {
         if bytes.len() < HEADER_LEN {
             return Err(invalid("map file is shorter than its header"));
