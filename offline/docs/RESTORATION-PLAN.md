@@ -1,5 +1,7 @@
 # Eco Reborn server restoration plan
 
+> **Historical upstream plan (2026-10-14).** Use [PRD.md](../../PRD.md) for current slice-first order and [PROGRESS.md](../../PROGRESS.md) for verified status. The historical phase numbers, bulk imports, co-op and cash-shop-first suggestions below do not authorize implementation. The [client gate](../../docs/PHASE-0A-CHECKLIST.md) and repository security/approval rules apply.
+
 Goal: the offline server behaves like the live game did for a solo player. NPCs talk and run
 their quests, monsters spawn and fight back, shops and the cash shop work, characters level up,
 learn skills, and everything persists. The cash shop lists every available item for free.
