@@ -33,3 +33,6 @@ __pycache__/
 # Generated audit output and ported community text
 /offline/docs/audit/
 /offline/translations/nekogame/
+
+# Private, independently established client trust baseline (never an official signature)
+/offline/security/*.local.json

@@ -2,6 +2,7 @@
 name = "eco-reborn"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Eco Reborn: loopback-only Emil Chronicle Online server"
 
@@ -13,7 +14,7 @@ num-bigint = "0.4"
 num-traits = "0.2"
 rand = "0.8"
 roxmltree = "0.20"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 sha1 = "0.10"
 
 [dev-dependencies]

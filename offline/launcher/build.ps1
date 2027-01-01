@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param([switch] $Check)
 
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\PathSafety.ps1')
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path $PSScriptRoot 'Program.cs'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
@@ -15,15 +17,10 @@ if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
     throw 'The launcher source file was not found.'
 }
 
-if (Test-Path -LiteralPath $client -PathType Leaf) {
-    Add-Type -AssemblyName System.Drawing
-    $clientIcon = [Drawing.Icon]::ExtractAssociatedIcon($client)
-    if ($null -ne $clientIcon) {
-        $stream = [IO.File]::Create($icon)
-        try { $clientIcon.Save($stream) }
-        finally { $stream.Dispose(); $clientIcon.Dispose() }
-    }
-}
+# Do not parse icons from an unverified proprietary executable during a source build.
+$null = Assert-OfflineSafePath -Root $root -Path $output -AllowMissing
+$null = Assert-OfflineSafePath -Root $root -Path (Join-Path $PSScriptRoot '..\target') -AllowMissing
+[void](New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot '..\target'))
 
 if (Test-Path -LiteralPath $icon -PathType Leaf) {
     & $compiler /nologo /target:winexe "/out:$output" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/win32icon:$icon" $source

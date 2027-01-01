@@ -1,21 +1,40 @@
-# Security Policy
+# Security policy
 
-## Supported versions
+Only the latest commit on `main` receives fixes. This is an early prototype, not a certified safe distribution
+of the original ECO client. The proprietary client is absent and unverified.
 
-Only the latest commit on `main` receives fixes.
+## Local trust boundary
 
-## How the game is meant to be isolated
+- The Rust services bind only to `127.0.0.1`. Game protocol behavior is unchanged by this hardening pass.
+- Normal launch requires a separate, explicitly established trusted-reference code manifest; it refuses missing,
+  changed, or additional executable content. Hash comparison does not establish the client's origin or safety.
+- Only firewall repair asks for UAC. The game wrapper refuses to run as Administrator.
+- Repair verifies staged blocking rules before replacing old rules. Failed repair retains existing/staged blocks;
+  it never disables Defender, changes global firewall profiles, or adds antivirus exclusions.
+- The launcher requires the exact effective application block set (all three profiles enabled, Full rule enforcement) and a single loopback `server.lst` endpoint.
+- Reparse points, junctions, symlinks, and out-of-workspace runtime write paths are refused. The repository must be
+  kept in a trusted local directory; checks do not defend against a hostile process with the same user privileges.
+- Save files and client data remain local. Back up `offline/saves/` before updating. Do not open untrusted databases.
+- Packet traces remain off unless explicitly enabled. Privacy-safe session reports exclude raw client data.
 
-All servers listen on `127.0.0.1` only. `Repair Isolation.cmd` adds Windows Firewall rules that block the game client
-(`eco.exe`, `eco_launch.exe`) and the server from reaching the internet, and the launcher refuses to start when those rules are missing
-or `eco_jp/server.lst` points anywhere other than `127.0.0.1:17831`. Packet traces are off unless you turn them on, and
-stay on your PC.
+Application firewall rules are **not a sandbox**: a malicious client can access local files or launch a different
+program. An old legitimate client may also contain vulnerabilities. Read [client trust, coverage and recovery
+limits](offline/security/README.md) before trying it. We do not provide a verified publisher checksum, bundle an
+unknown client, or claim that an antivirus scan proves safety.
 
-A way to reach the servers from another computer, to make the client connect elsewhere while the launcher reports the
-game as isolated, or to make the launcher or tools write outside the project and client folders counts as a security
-problem.
+## Automated checks
 
-## Reporting a vulnerability
+The lockfile uses a patched bundled SQLite release. CI checks exact registry checksums, yanked crate versions, and
+known OSV advisories, plus source-only Rust tests and Windows launcher/firewall mocks. No proprietary client or
+external game data is downloaded in CI. Ten reference-data tests require separately supplied authorized fixtures;
+source-only success does not imply these tests or a real client session passed.
 
-Please report it privately through this repository's **Security** tab (**Report a vulnerability**), not as a public
-issue. Include the steps to reproduce and the session report from `offline/reports/` if there is one.
+An advisory database is not exhaustive, and passing tests does not guarantee freedom from malicious code. Actual
+UAC, Windows policy, Defender, and original client execution need separate authorized native testing.
+
+## Reporting
+
+If private vulnerability reporting is enabled on this fork, use **Security → Report a vulnerability**. Otherwise
+contact the repository owner privately before posting details. Do not attach credentials, client archives, save
+files, or raw traces publicly. A way to bypass the promised launch/path checks or expose a service beyond loopback
+counts as a security problem. Include the affected commit and a minimal synthetic reproduction where possible.

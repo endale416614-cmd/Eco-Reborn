@@ -14,15 +14,19 @@ param(
     [string] $Client = 'eco_jp'
 )
 
+. (Join-Path $PSScriptRoot 'PathSafety.ps1')
+. (Join-Path $PSScriptRoot 'ClientIntegrity.ps1')
 . (Join-Path $PSScriptRoot 'diagnostics.ps1')
 
 function Get-OfflineClient {
     param([string] $Name)
     $workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-    $directory = Join-Path $workspace $Name
+    if ($Name -cne 'eco_jp') { throw 'Unsupported client folder.' }
+    $directory = Assert-OfflineSafePath -Root $workspace -Path (Join-Path $workspace $Name)
     $exe = Join-Path $directory 'eco.exe'
     $serverList = Join-Path $directory 'server.lst'
     foreach ($path in @($exe, $serverList)) {
+        $null = Assert-OfflineSafePath -Root $directory -Path $path
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required client file is missing: $path" }
     }
     [pscustomobject]@{
@@ -51,7 +55,7 @@ function Assert-OfflineFirewallIsolation {
         $paths = @(Get-OfflineAppPaths)
         $plan = @(Get-OfflineFirewallPlan -Paths $paths)
         $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
-        $owned = @($rules | Where-Object { $_.Group -eq $script:RuleGroup })
+        $owned = @(Select-OfflineInstallRules -Rules $rules -Paths $paths)
         if (-not (Test-OfflineRuleSet -Rules $owned -Plan $plan)) { throw 'the complete matching application rule set is not active' }
     } catch {
         throw "Cannot verify offline network isolation. Run 'Repair Isolation.cmd' in the Eco Reborn folder (approve the UAC prompt), then retry. Details: $($_.Exception.Message)"
@@ -69,13 +73,15 @@ function Test-OfflineListenerTable {
 }
 
 function Get-OfflineServerExecutable {
-    $path = Join-Path $PSScriptRoot 'target\release\eco-reborn.exe'
+    $path = Assert-OfflineSafePath -Root $PSScriptRoot -Path (Join-Path $PSScriptRoot 'target\release\eco-reborn.exe')
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Release server not found: $path (build offline first)." }
     (Resolve-Path -LiteralPath $path).Path
 }
 
 function Initialize-OfflineDirectories {
     param([string] $LogDirectory, [string] $SaveDirectory)
+    $null = Assert-OfflineSafePath -Root $PSScriptRoot -Path $LogDirectory -AllowMissing
+    $null = Assert-OfflineSafePath -Root $PSScriptRoot -Path $SaveDirectory -AllowMissing
     [void](New-Item -ItemType Directory -Force -Path $LogDirectory, $SaveDirectory)
 }
 
@@ -156,6 +162,7 @@ function Set-OfflineClientResolution {
     if ((Get-OfflineDisplayMode) -ne 'borderless') { return }
     $ini = Join-Path $Directory 'eco.ini'
     if (-not (Test-Path -LiteralPath $ini -PathType Leaf)) { return }
+    $null = Assert-OfflineSafePath -Root $Directory -Path $ini
     Add-Type -AssemblyName System.Windows.Forms
     $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
     $text = [IO.File]::ReadAllText($ini, [Text.Encoding]::Unicode)
@@ -171,6 +178,7 @@ function Start-OfflineDisplayWatcher {
     if ((Get-OfflineDisplayMode) -ne 'borderless') { return $null }
     $tool = Join-Path $PSScriptRoot 'target\eco-window.exe'
     if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { return $null }
+    $null = Assert-OfflineSafePath -Root $PSScriptRoot -Path $tool
     Start-Process -FilePath $tool -ArgumentList 'watch' -WindowStyle Hidden -PassThru
 }
 
@@ -207,8 +215,22 @@ function Wait-OfflineGame {
     }
 }
 
+function Assert-OfflineRuntimePaths {
+    foreach ($name in @('reports', 'logs', 'saves', 'saves/world.sqlite', 'saves/world.sqlite-wal', 'saves/world.sqlite-shm')) {
+        $null = Assert-OfflineSafePath -Root $PSScriptRoot -Path (Join-Path $PSScriptRoot $name) -AllowMissing
+    }
+}
+
+function Confirm-OfflineClient {
+    param($ClientInfo)
+    try { Assert-OfflineClientIntegrity -ClientRoot $ClientInfo.Directory }
+    catch { $script:ClientIntegrityMissing = $true; throw }
+}
+
 function Invoke-OfflineStart {
     param([string] $ClientName)
+    Assert-OfflineStandardUser
+    Assert-OfflineRuntimePaths
     $worldPort = 17831
     $loginPort = 17832
     $mapPort = 17833
@@ -217,6 +239,7 @@ function Invoke-OfflineStart {
     Write-OfflineDiagnosticStage -Report $report -Stage 'wrapper_start'
     try {
         $client = Get-OfflineClient -Name $ClientName
+        Confirm-OfflineClient -ClientInfo $client
         if (-not (Test-OfflineServerListText -Text $client.ServerList -Port $worldPort)) {
             throw "Refusing to launch: $ClientName server.lst must contain exactly one endpoint at 127.0.0.1:$worldPort. No client files were changed."
         }
@@ -286,6 +309,7 @@ function Invoke-OfflineStart {
         Write-OfflineDiagnosticStage -Report $report -Stage 'world_ready'
 
         $stage = 'client_start'
+        Confirm-OfflineClient -ClientInfo $client
         Set-OfflineClientResolution -Directory $client.Directory
         $game = Start-OfflineChild -Path $client.Executable `
             -Arguments @('/launch', '-u:test', '-p:96e79218965eb72c92a549dd5a330112') `
@@ -352,8 +376,11 @@ function Invoke-OfflineStart {
 if ($MyInvocation.InvocationName -ne '.') {
     try { Invoke-OfflineStart -ClientName $Client }
     catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
         [Console]::Error.WriteLine('Eco Reborn startup failed. Check the privacy-safe report in offline/reports; verify the client files, free local ports, and offline isolation.')
         # Exit code 3 lets the desktop launcher tell the player to run Repair Isolation.cmd.
+        if ($script:ElevatedLaunchRejected) { exit 5 }
+        if ($script:ClientIntegrityMissing) { exit 4 }
         if ($script:IsolationMissing) { exit 3 }
         exit 1
     }

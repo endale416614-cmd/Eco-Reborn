@@ -1,35 +1,36 @@
-<#
-.SYNOPSIS
-  Reversibly blocks the ECO client and launcher from non-loopback network peers.
-.DESCRIPTION
-  Enable adds per-application Windows Firewall block rules for the installed game clients,
-  their launchers, and any eco-reborn.exe debug/release build found in offline/target.
-  Rules exclude IPv4 loopback and IPv6 ::1 so a local emulator can communicate. Enable requires UAC
-  elevation and an already-enabled firewall on every profile. Disable also requires elevation
-  and removes only rules in this script's dedicated group; Status verifies the full effective
-  rule set in ActiveStore. The rules do not isolate other
-  processes, and they do not disable or change global firewall settings.
-.PARAMETER Action
-  Enable, Disable, or Status. The default is Status.
-.EXAMPLE
-  .\Set-RebornIsolation.ps1 Enable
-  Run from an elevated PowerShell window, then use Disable to restore the previous rule state.
-#>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Enable', 'Disable', 'Status')]
+    [ValidateSet('Enable', 'Repair', 'Disable', 'Status')]
     [string] $Action = 'Status'
 )
 
+. (Join-Path $PSScriptRoot 'PathSafety.ps1')
+. (Join-Path $PSScriptRoot 'ClientIntegrity.ps1')
+
 $script:RuleGroup = 'Eco Reborn Isolation (managed by Set-RebornIsolation.ps1)'
-# Group used before the 2026-10-14 rebrand; Disable also removes its rules.
-$script:LegacyRuleGroups = @('ECO Offline Isolation (managed by Set-OfflineIsolation.ps1)')
+$script:StagingGroup = $script:RuleGroup + ' [staged repair]'
+# Legacy rules are never deleted automatically; inspect them separately in Windows Firewall.
 $script:RemoteRanges = @(
     '0.0.0.0-126.255.255.255',
     '128.0.0.0-255.255.255.255',
     '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
 )
+
+function Get-OfflineInstallPaths {
+    # Fixed names also allow explicit uninstall when client/build files were removed.
+    $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    @('eco_jp/eco.exe', 'eco_jp/eco_launch.exe', 'offline/target/debug/eco-reborn.exe', 'offline/target/release/eco-reborn.exe') |
+        ForEach-Object { [IO.Path]::GetFullPath((Join-Path $root $_)) }
+}
+
+function Select-OfflineInstallRules {
+    param([object[]] $Rules, [string[]] $Paths)
+    foreach ($rule in @($Rules | Where-Object { $_.Group -in @($script:RuleGroup, $script:StagingGroup) })) {
+        $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        if ($app.Program -in $Paths) { $rule }
+    }
+}
 
 function Get-OfflineAppPaths {
     $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -40,11 +41,12 @@ function Get-OfflineAppPaths {
         if (Test-Path -LiteralPath $optional -PathType Leaf) { $paths += $optional }
     }
 
+    Assert-OfflineClientIntegrity -ClientRoot $jpDir
     foreach ($path in $paths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Required application executable was not found: $path"
         }
-        $resolved = (Resolve-Path -LiteralPath $path -ErrorAction Stop).Path
+        $resolved = Assert-OfflineSafePath -Root $root -Path $path
         if ([IO.Path]::GetExtension($resolved) -ne '.exe' -or
             -not $resolved.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Executable path is outside the expected workspace or is not an .exe: $resolved"
@@ -75,17 +77,14 @@ function Get-OfflineFirewallPlan {
     }
 }
 
-function Test-IsAdministrator {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
+function Test-IsAdministrator { Test-OfflineAdministrator }
 
 function Test-RuleMatchesPlan {
     param($Rule, $Plan, $ApplicationFilter, $AddressFilter, $PortFilter)
     $Rule.Enabled -eq 'True' -and $Rule.Action -eq 'Block' -and
         $Rule.Direction -eq $Plan.Direction -and $Rule.Profile -eq 'Any' -and
         $ApplicationFilter.Program -eq $Plan.Program -and
+        @($AddressFilter.LocalAddress).Count -eq 1 -and @($AddressFilter.LocalAddress)[0] -eq 'Any' -and
         $AddressFilter.RemoteAddress.Count -eq $Plan.RemoteAddress.Count -and
         (@($AddressFilter.RemoteAddress | Sort-Object) -join ',') -eq (@($Plan.RemoteAddress | Sort-Object) -join ',') -and
         $PortFilter.Protocol -eq 'Any' -and $PortFilter.LocalPort -eq 'Any' -and $PortFilter.RemotePort -eq 'Any'
@@ -95,7 +94,7 @@ function Test-OfflineRuleNames {
     param([object[]] $Rules, [object[]] $Plan)
     if ($Rules.Count -ne $Plan.Count) { return $false }
     foreach ($entry in $Plan) {
-        $matches = @($Rules | Where-Object { $_.Name -eq $entry.Name -and $_.Group -eq $script:RuleGroup })
+        $matches = @($Rules | Where-Object { $_.Name -eq $entry.Name -and $_.Group -eq $entry.Group })
         if ($matches.Count -ne 1) { return $false }
     }
     return $true
@@ -103,7 +102,22 @@ function Test-OfflineRuleNames {
 
 function Test-OfflineProfilesEnabled {
     param([object[]] $Profiles)
-    $Profiles.Count -gt 0 -and @($Profiles | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0
+    if ($Profiles.Count -ne 3) { return $false }
+    foreach ($name in @('Domain', 'Private', 'Public')) {
+        $matches = @($Profiles | Where-Object Name -eq $name)
+        if ($matches.Count -ne 1 -or $matches[0].Enabled -ne 'True') { return $false }
+        if ([string]$matches[0].AllowLocalFirewallRules -notin @('True', 'NotConfigured')) { return $false }
+        $disabled = @($matches[0].DisabledInterfaceAliases | Where-Object { $_ -and $_ -ne 'NotConfigured' })
+        if ($disabled.Count) { return $false }
+    }
+    return $true
+}
+
+function Test-OfflineRuleEnforced {
+    param($Rule)
+    # MSFT_NetFirewallRule ActiveStore: Full=1; zero/missing/partial/disallowed fails closed.
+    $statuses = @($Rule.EnforcementStatus)
+    $statuses.Count -gt 0 -and @($statuses | Where-Object { [string]$_ -notin @('1', 'Full') }).Count -eq 0
 }
 
 function Test-OfflineRuleSet {
@@ -111,100 +125,165 @@ function Test-OfflineRuleSet {
     if (-not (Test-OfflineRuleNames -Rules $Rules -Plan $Plan)) { return $false }
     foreach ($entry in $Plan) {
         $matches = @($Rules | Where-Object { $_.Name -eq $entry.Name })
-        if ($matches.Count -ne 1 -or $matches[0].Group -ne $script:RuleGroup) { return $false }
+        if ($matches.Count -ne 1 -or $matches[0].Group -ne $entry.Group) { return $false }
+        if (-not (Test-OfflineRuleEnforced $matches[0])) { return $false }
         $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
         $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
         $port = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
+        $interface = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
+        $interfaceType = Get-NetFirewallInterfaceTypeFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
+        $service = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $matches[0] -ErrorAction Stop
+        if (@($interface.InterfaceAlias).Count -ne 1 -or @($interface.InterfaceAlias)[0] -ne 'Any' -or
+            $interfaceType.InterfaceType -ne 'Any' -or $service.Service -ne 'Any') { return $false }
         if (-not (Test-RuleMatchesPlan $matches[0] $entry $app $address $port)) { return $false }
     }
     return $true
 }
 
-function Invoke-OfflineIsolation {
-    param([string] $SelectedAction)
-    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'This script requires Windows PowerShell or PowerShell on Windows.' }
-    if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) {
-        throw 'Windows Defender Firewall cmdlets are unavailable.'
-    }
-
-    if ($SelectedAction -eq 'Disable') {
-        if (-not (Test-IsAdministrator)) { throw 'Run this action from an elevated PowerShell window (UAC). No rules were changed.' }
-        $allPersistentRules = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
-        $groups = @($script:RuleGroup) + $script:LegacyRuleGroups
-        $owned = @($allPersistentRules | Where-Object { $groups -contains $_.Group })
-        if ($owned.Count) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
-        $allActiveRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
-        if (@($allActiveRules | Where-Object { $groups -contains $_.Group }).Count) {
-            throw 'Persistent rules were removed, but ActiveStore still contains rules in the isolation group.'
+function Get-OfflineOwnedRules {
+    param([object[]] $Rules)
+    # A group label alone is not proof of ownership. Require our exact path-derived name.
+    foreach ($rule in @($Rules | Where-Object { $_.Group -in @($script:RuleGroup, $script:StagingGroup) })) {
+        $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($app.Program) -or $app.Program -eq 'Any') { throw 'Unrecognized rule in managed isolation group; no rules were changed.' }
+        $expected = @(Get-OfflineFirewallPlan -Paths @($app.Program) | Where-Object Direction -eq $rule.Direction)
+        $suffix = if ($rule.Group -eq $script:StagingGroup) { '_Staged' } else { '' }
+        if ($expected.Count -ne 1 -or $rule.Name -cne ($expected[0].Name + $suffix)) {
+            throw 'Unrecognized rule in managed isolation group; no rules were changed.'
         }
-        'Offline isolation rules removed.'
-        return
+        $rule
     }
+}
 
-    if ($SelectedAction -eq 'Status') {
-        $plan = @(Get-OfflineFirewallPlan -Paths (Get-OfflineAppPaths))
-        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
-        if (-not (Test-OfflineProfilesEnabled -Profiles $profiles)) {
-            throw 'Status cannot confirm isolation because one or more active firewall profiles are disabled or unavailable.'
-        }
-        $allActiveRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
-        $owned = @($allActiveRules | Where-Object { $_.Group -eq $script:RuleGroup })
-        if ($owned.Count) {
-            if (-not (Test-OfflineRuleSet -Rules $owned -Plan $plan)) {
-                throw 'Offline isolation is partial or mismatched in ActiveStore. Do not rely on isolation until repaired.'
-            }
-            $owned | Select-Object DisplayName, Direction, Action, Enabled, Profile
-        } else {
-            'Offline isolation is disabled (no managed firewall rules found).'
-        }
-        return
-    }
+function Add-OfflinePlannedRule {
+    param($Entry)
+    New-NetFirewallRule -Name $Entry.Name -DisplayName ('Eco Reborn isolation: ' + [IO.Path]::GetFileName($Entry.Program) + ' ' + $Entry.Direction) `
+        -Group $Entry.Group -Program $Entry.Program -Direction $Entry.Direction -Action Block `
+        -Profile Any -Protocol Any -LocalAddress Any -InterfaceAlias Any -InterfaceType Any -Service Any -RemoteAddress $Entry.RemoteAddress -Enabled True -ErrorAction Stop | Out-Null
+}
 
-    if (-not (Test-IsAdministrator)) { throw 'Run this action from an elevated PowerShell window (UAC). No rules were changed.' }
-    $plan = @(Get-OfflineFirewallPlan -Paths (Get-OfflineAppPaths))
-
+function Assert-OfflineProfilesEnabled {
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
     if (-not (Test-OfflineProfilesEnabled -Profiles $profiles)) {
-        $disabledProfiles = @($profiles | Where-Object { $_.Enabled -ne 'True' })
-        if (-not $profiles.Count) { throw 'No active firewall profiles were returned; no rules were changed.' }
-        throw ('Firewall must already be enabled for every profile. Disabled: ' + (($disabledProfiles.Name) -join ', '))
+        throw 'Every Windows Firewall profile must already be enabled. Global settings were not changed.'
     }
+}
 
-    $allActiveRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
-    foreach ($entry in $plan) {
-        $existing = @($allActiveRules | Where-Object { $_.Name -eq $entry.Name })
-        if ($existing.Count) {
-            if ($existing.Count -ne 1 -or $existing[0].Group -ne $script:RuleGroup) {
-                throw "A firewall rule named '$($entry.Name)' exists but is not this script's expected rule. No rule was overwritten."
-            }
-            $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $existing[0] -ErrorAction Stop
-            $address = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $existing[0] -ErrorAction Stop
-            $port = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $existing[0] -ErrorAction Stop
-            if (-not (Test-RuleMatchesPlan $existing[0] $entry $app $address $port)) {
-                throw "A firewall rule named '$($entry.Name)' exists but does not match the expected rule. No rule was overwritten."
-            }
-            continue
+function Invoke-OfflineRepairPlan {
+    param([object[]] $Plan)
+    if (-not $Plan.Count) { throw 'Cannot repair an empty isolation plan.' }
+    Assert-OfflineProfilesEnabled
+    $persistent = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
+    $owned = @(Get-OfflineOwnedRules -Rules @(Select-OfflineInstallRules -Rules $persistent -Paths $Plan.Program))
+    $activeOwned = @(Get-OfflineOwnedRules -Rules @(Select-OfflineInstallRules -Rules $active -Paths $Plan.Program))
+    # Refuse GPO/foreign conflicts rather than changing policy we do not own.
+    foreach ($rule in $activeOwned) {
+        if (@($owned | Where-Object { $_.Name -eq $rule.Name }).Count -ne 1) {
+            throw 'Isolation includes a non-local policy rule. No rules were changed.'
         }
-        New-NetFirewallRule -Name $entry.Name -DisplayName ('Eco Reborn isolation: ' + [IO.Path]::GetFileName($entry.Program) + ' ' + $entry.Direction) `
-            -Group $entry.Group -Program $entry.Program -Direction $entry.Direction -Action Block `
-            -Profile Any -Protocol Any -RemoteAddress $entry.RemoteAddress -Enabled True -ErrorAction Stop | Out-Null
     }
-    $allActiveRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
-    $effectiveRules = @($allActiveRules | Where-Object { $_.Group -eq $script:RuleGroup })
-    if (-not (Test-OfflineRuleSet -Rules $effectiveRules -Plan $plan)) {
-        throw 'Enable did not produce the complete matching rule set in ActiveStore. Check the firewall policy and retry.'
+    if (Test-OfflineRuleSet -Rules $activeOwned -Plan $Plan) {
+        'Offline isolation is already complete and effective. No rules were changed.'
+        return
     }
-    'Offline isolation enabled for the game client and launcher (plus the local emulator if present). Loopback remains allowed.'
+    $staged = @($Plan | ForEach-Object {
+        $copy = $_ | Select-Object *
+        $copy.Name += '_Staged'
+        $copy.Group = $script:StagingGroup
+        $copy
+    })
+    # Complete all conflict validation before the first mutation.
+    foreach ($entry in @($Plan) + @($staged)) {
+        $existing = @($active | Where-Object Name -eq $entry.Name)
+        $local = @($persistent | Where-Object Name -eq $entry.Name)
+        if ($existing.Count -gt 1 -or $local.Count -gt 1 -or
+            @($existing | Where-Object Group -ne $entry.Group).Count -or
+            @($local | Where-Object Group -ne $entry.Group).Count) {
+            throw 'Conflicting firewall rule name. No rules were changed.'
+        }
+        if ($entry.Group -eq $script:StagingGroup -and $existing.Count -and
+            -not (Test-OfflineRuleSet -Rules $existing -Plan @($entry))) {
+            throw 'An earlier staged repair has been changed. Inspect it in Windows Firewall; no rules were changed.'
+        }
+    }
+    # Establish a complete second block set BEFORE replacing/removing any original rules.
+    foreach ($entry in $staged) {
+        if (-not @($active | Where-Object Name -eq $entry.Name).Count) { Add-OfflinePlannedRule $entry }
+    }
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
+    $stagedActive = @($active | Where-Object { $_.Name -in $staged.Name })
+    if (-not (Test-OfflineRuleSet -Rules $stagedActive -Plan $staged)) {
+        throw 'Staged repair did not become effective. Original rules were retained; any added blocking rules were also retained.'
+    }
+    Assert-OfflineProfilesEnabled
+    # Protection is now provided by the verified staged block set throughout replacement.
+    foreach ($entry in $Plan) {
+        $existing = @($active | Where-Object Name -eq $entry.Name)
+        if ($existing.Count -and (Test-OfflineRuleSet -Rules $existing -Plan @($entry))) { continue }
+        $local = @($owned | Where-Object Name -eq $entry.Name)
+        if ($local.Count) { $local | Remove-NetFirewallRule -ErrorAction Stop }
+        Add-OfflinePlannedRule $entry
+    }
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
+    $current = @($active | Where-Object { $_.Name -in $Plan.Name })
+    if (-not (Test-OfflineRuleSet -Rules $current -Plan $Plan)) {
+        throw 'Repair is incomplete. Staged blocking rules remain active; do not launch until Status passes.'
+    }
+    # Only known path-derived managed rules; never blanket-delete a group or legacy rules.
+    $persistent = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+    $obsolete = @(Get-OfflineOwnedRules -Rules @(Select-OfflineInstallRules -Rules $persistent -Paths $Plan.Program) | Where-Object { $_.Name -notin $Plan.Name })
+    if ($obsolete.Count) { $obsolete | Remove-NetFirewallRule -ErrorAction Stop }
+    Assert-OfflineProfilesEnabled
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
+    $final = @(Select-OfflineInstallRules -Rules $active -Paths $Plan.Program)
+    if (-not (Test-OfflineRuleSet -Rules $final -Plan $Plan)) { throw 'Final isolation verification failed. Check Windows policy; do not launch.' }
+    'Offline isolation repaired and verified. Global firewall and Defender settings were not changed.'
+}
+
+function Assert-OfflineFirewallPlatform {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'This script requires Windows.' }
+    if (-not (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue)) { throw 'Windows Firewall cmdlets are unavailable.' }
+}
+
+function Assert-OfflineInstallStopped {
+    $paths = @(Get-OfflineInstallPaths)
+    foreach ($process in @(Get-Process -Name 'eco', 'eco_launch', 'eco-reborn' -ErrorAction SilentlyContinue)) {
+        $path = $process.Path
+        if ([string]::IsNullOrWhiteSpace($path) -or $path -in $paths) {
+            throw 'Close the client, vendor launcher, and local servers before removing isolation. An unidentifiable matching process also prevents removal.'
+        }
+    }
+}
+
+function Invoke-OfflineIsolation {
+    param([string] $SelectedAction)
+    Assert-OfflineFirewallPlatform
+    if ($SelectedAction -eq 'Disable') {
+        if (-not (Test-IsAdministrator)) { throw 'Only this firewall action requires Administrator. No rules were changed.' }
+        Assert-OfflineInstallStopped
+        $rules = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction Stop)
+        $owned = @(Get-OfflineOwnedRules -Rules @(Select-OfflineInstallRules -Rules $rules -Paths (Get-OfflineInstallPaths)))
+        if ($owned.Count) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
+        'Recognized local isolation rules removed. Game launch remains blocked until isolation is repaired. Legacy rules were not modified.'
+        return
+    }
+    # Integrity/path checks happen before firewall mutations, including on elevated repair.
+    $plan = @(Get-OfflineFirewallPlan -Paths (Get-OfflineAppPaths))
+    if ($SelectedAction -eq 'Status') {
+        Assert-OfflineProfilesEnabled
+        $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)
+        $owned = @(Select-OfflineInstallRules -Rules $rules -Paths $plan.Program)
+        if (-not (Test-OfflineRuleSet -Rules $owned -Plan $plan)) { throw 'Isolation is missing, incomplete, or mismatched. Do not launch.' }
+        'Complete isolation rule set is active.'
+        return
+    }
+    if ($SelectedAction -notin @('Enable', 'Repair')) { throw 'Invalid isolation action.' }
+    if (-not (Test-IsAdministrator)) { throw 'Only firewall repair requires Administrator. No rules were changed.' }
+    Invoke-OfflineRepairPlan -Plan $plan
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
     try { Invoke-OfflineIsolation -SelectedAction $Action }
-    catch {
-        $message = $_.Exception.Message
-        if ($message -match 'access is denied|access denied') {
-            $message = 'Windows denied access to firewall data. Run PowerShell as Administrator and retry.'
-        }
-        Write-Error $message
-        exit 1
-    }
+    catch { Write-Error $_.Exception.Message; exit 1 }
 }

@@ -13,30 +13,36 @@ internet.
 Eco Reborn needs the last official Japanese client (2017-08-31, `eco.exe` version 1.239.0.1). This project does not
 include it.
 
-### [Download the Japanese ECO client (eco_jp.zip, Google Drive)](https://drive.google.com/file/d/18NU7MRoc79DAIjFVyVUb_q6cjzYEtdbz/view?usp=sharing)
+Obtain a client yourself only from a source whose provenance you can establish. This fork does not endorse or
+redistribute third-party client downloads. **An unknown client is not safe merely because its archive has a hash.**
+Read [client trust and isolation](offline/security/README.md) before extracting or launching anything. The launcher
+requires an explicit local manifest from a separate, independently trusted reference copy; none is bundled or created
+automatically. A matching hash detects changes, not malware or publisher authenticity.
 
-This is the client archive shared by the [EcoServerEmulator](https://github.com/cm-MMK-2/EcoServerEmulator) project.
-Extract it so the folder is called `eco_jp` and sits next to the `offline` folder of this repository.
-
-Other clients are not supported. The Nekogame community client (v935) has the same game build, but its `eco.exe` is
-modified to expect a different start switch and its tables are already partly translated, so use the archive above.
+Place the playable copy in `eco_jp` next to `offline`. Other client variants are not supported. Do not run vendor
+launchers or change their executable code to bypass checks.
 
 ## Setup
 
 There is no packaged release yet, so for now you build it yourself.
 
-Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (stable), Windows PowerShell 5.1 and the .NET Framework 4
-C# compiler (both come with Windows), and Python 3.10+ for the English patch and the tools.
+Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (1.89 or newer; CI pins 1.101.0), Windows PowerShell 5.1 and the .NET Framework 4
+C# compiler (both come with Windows), and Python 3.11+ for the English patch and the tools.
 
-1. `git clone https://github.com/endale416614-cmd/Eco-Reborn.git` and put the extracted `eco_jp` folder inside it.
+1. `git clone https://github.com/ferianbagaskara/Eco-Reborn.git` and put the extracted `eco_jp` folder inside it.
 2. Point the client at the local server: replace the contents of `eco_jp/server.lst` with
    `Eco Reborn,127.0.0.1:17831,` (one line; keep a copy of the original).
-3. Build the server: `cargo build --release --manifest-path offline/Cargo.toml`
+3. Build the server: `cargo build --locked --release --manifest-path offline/Cargo.toml`
 4. Build the launcher: `powershell -NoProfile -File offline/launcher/build.ps1`. This creates `Eco Reborn.exe` in
    the repository root.
-5. Run `Repair Isolation.cmd` once and approve the Windows prompt. It adds the firewall rules that keep the client and
+5. Establish and verify the [local client integrity manifest](offline/security/README.md). Do not proceed without
+   a trusted reference. This step does not run the client.
+6. Run `Repair Isolation.cmd` once and approve the Windows prompt. It adds the firewall rules that keep the client and
    server off the internet. The launcher will not start without them. Run it again if you move the folder.
-6. Start the game with `Eco Reborn.exe`.
+7. Start the game with `Eco Reborn.exe`, **not as Administrator**.
+
+Close the elevated repair window before playing. Never disable Defender/firewall or add an exclusion to make a client run.
+The firewall only blocks the listed programs, not arbitrary child processes, and is not a sandbox.
 
 The launcher starts the three local servers, starts the game, and shuts everything down when you quit. Your save is
 `offline/saves/world.sqlite`. Each session writes a plain-text report to `offline/reports/`; attach the newest one
@@ -98,7 +104,8 @@ The work is split into phases in [offline/docs/RESTORATION-PLAN.md](offline/docs
 | `offline/src/` | the server (Rust): world, login and map services, save store, autotest runner |
 | `offline/launcher/` | the one-click launcher (C#, WinForms) |
 | `offline/Start-EcoReborn.ps1` | service start-up, isolation checks, reports and cleanup used by the launcher |
-| `offline/Set-RebornIsolation.ps1` | firewall isolation rules (`Repair Isolation.cmd` runs it) |
+| `offline/Set-RebornIsolation.ps1` | staged firewall repair and effective-rule checks |
+| `offline/ClientIntegrity.ps1`, `offline/security/` | local trusted-reference gate and safety limits |
 | `offline/data/` | map data from SagaECO (GPL-3.0, see `offline/data/NOTICE.txt`) |
 | `offline/translations/` | English translations and their review notes |
 | `offline/tests/` | autotest scenarios and PowerShell tests |
@@ -106,9 +113,17 @@ The work is split into phases in [offline/docs/RESTORATION-PLAN.md](offline/docs
 
 ## Testing
 
-- `cargo test --release --manifest-path offline/Cargo.toml` runs the Rust tests. Some of them read SagaECO's data:
-  clone [tarathep/SagaECO](https://github.com/tarathep/SagaECO) at commit `ab51ddc` into `research/SagaECO` to run
-  them.
+- `python offline/tools/Test-Source.py` runs all self-contained Rust tests using the locked dependencies. It prints
+  the ten exact existing tests requiring separately supplied external reference data; they are not silently passed.
+  No client or reference game data is fetched by this command or by CI.
+- `python offline/tools/Check-Dependencies.py` checks every locked crates.io dependency's published checksum, yanked
+  status, and OSV advisory status. It requires network access and fails closed on query errors.
+- `cargo test --locked --release --manifest-path offline/Cargo.toml` additionally runs the external-data tests if you
+  separately provide an authorized SagaECO reference at `research/SagaECO` (original reference commit `ab51ddc`).
+- Windows source-only checks: `Test-RebornIsolation.ps1`, `Test-RebornLauncher.ps1`, `Test-ClientIntegrity.ps1` and
+  `Test-Diagnostics.ps1` under `offline/tests/`. They use synthetic files and mocked firewall/process operations.
+- `.github/workflows/verify.yml` builds/tests Rust on Linux and Windows, runs the Windows script/desktop fixture
+  checks, and audits dependencies weekly. Actions are pinned and the job token is read-only.
 - `Run Autotests.cmd` plays scripted sessions (`offline/tests/scenarios/*.eco`) against throwaway servers and saves.
   See [offline/tests/scenarios/README.md](offline/tests/scenarios/README.md).
 - `python offline/tools/debug/eco_debug.py status` shows the running services, isolation state and the newest report.

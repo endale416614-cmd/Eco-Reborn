@@ -1,0 +1,67 @@
+name: verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check exact crate versions, registry hashes, yanks and known advisories
+        run: python3 offline/tools/Check-Dependencies.py
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install pinned official Rust toolchain
+        run: rustup toolchain install 1.101.0 --profile minimal
+      - name: Build and test without external game data
+        env:
+          RUSTUP_TOOLCHAIN: '1.101.0'
+        run: |
+          cargo build --locked --release --manifest-path offline/Cargo.toml
+          python offline/tools/Test-Source.py
+
+  windows-launcher:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Launcher and isolation tests (mocks and inert fixtures only)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./offline/tests/Test-RebornIsolation.ps1
+          & ./offline/tests/Test-RebornLauncher.ps1
+          & ./offline/tests/Test-ClientIntegrity.ps1
+          & ./offline/tests/Test-Diagnostics.ps1
+      - name: Compile and test desktop launcher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force offline/target | Out-Null
+          & ./offline/launcher/build.ps1 -Check
+          & ./offline/tests/Test-DesktopLauncher.ps1

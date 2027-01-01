@@ -19,6 +19,10 @@ internal static class LauncherChecks
         Assert(isolation.Contains("Repair Isolation.cmd") && isolation.Contains(@"F:\ECO Path"),
             "missing isolation names the repair file and folder");
         Assert(LauncherForm.IsolationMissingExitCode == 3, "isolation exit code matches Start-EcoReborn.ps1");
+        Assert(LauncherForm.IntegrityMissingExitCode == 4 && LauncherForm.ElevatedLaunchExitCode == 5,
+            "security refusal exit codes match Start-EcoReborn.ps1");
+        Assert(LauncherForm.IntegrityMessage(@"F:\ECO Path").Contains("independently trusted reference"),
+            "integrity refusal explains the trust prerequisite");
         return 0;
     }
 

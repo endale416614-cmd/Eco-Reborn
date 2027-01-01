@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_fixture_and_boundary_ordering() {
+    fn timed_supplied_fixture() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -594,7 +594,10 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/timed-hunt-events.csv");
         let report = replay_timed(&root, &events).unwrap();
         assert!(report.contains("time_limit_seconds=3600\nevents_count=9\ncredited_count=5\nprogress=5/5\nstatus=COMPLETED"));
+    }
 
+    #[test]
+    fn timed_boundary_ordering() {
         let t = Temp::new();
         t.source(&DEF.replace("</Quest>", "<Time>60</Time></Quest>"));
         assert!(timed_events(&t, "")
