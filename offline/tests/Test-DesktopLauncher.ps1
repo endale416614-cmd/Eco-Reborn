@@ -20,18 +20,26 @@ Start-Sleep -Seconds 1
 Add-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture-complete') -Value 'done'
 exit 0
 '@)
-foreach ($run in 1..3) {
-    $process = Start-Process -FilePath $fixtureExe -WorkingDirectory $env:WINDIR -WindowStyle Hidden -PassThru
-    try {
-        if (-not $process.WaitForExit(10000)) {
-            $process.Kill()
-            [void]$process.WaitForExit(5000)
-            throw 'The isolated desktop launcher did not finish after its fake session ended.'
-        }
-        if ($process.ExitCode -ne 0) { throw 'The isolated desktop launcher exited with an error.' }
-        if (@(Get-Content -LiteralPath (Join-Path $fixture 'offline\fixture-complete')).Count -ne $run) {
-            throw 'The fake session did not reach its normal completion.'
-        }
-    } finally { $process.Dispose() }
+$previousPolicyPref = $env:PSExecutionPolicyPreference
+$hasPreviousPolicyPref = Test-Path Env:PSExecutionPolicyPreference
+try {
+    Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+    foreach ($run in 1..3) {
+        $process = Start-Process -FilePath $fixtureExe -WorkingDirectory $env:WINDIR -WindowStyle Hidden -PassThru
+        try {
+            if (-not $process.WaitForExit(10000)) {
+                $process.Kill()
+                [void]$process.WaitForExit(5000)
+                throw 'The isolated desktop launcher did not finish after its fake session ended.'
+            }
+            if ($process.ExitCode -ne 0) { throw 'The isolated desktop launcher exited with an error.' }
+            if (@(Get-Content -LiteralPath (Join-Path $fixture 'offline\fixture-complete')).Count -ne $run) {
+                throw 'The fake session did not reach its normal completion.'
+            }
+        } finally { $process.Dispose() }
+    }
+} finally {
+    if ($hasPreviousPolicyPref) { $env:PSExecutionPolicyPreference = $previousPolicyPref }
+    else { Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue }
 }
 Write-Output 'Desktop launcher lifecycle check passed (three fake sessions, spaced path, unrelated working directory).'

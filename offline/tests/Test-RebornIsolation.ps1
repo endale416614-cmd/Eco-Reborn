@@ -238,3 +238,46 @@ Expect-RepairRefusal { Invoke-OfflineIsolation Disable }
 function Get-Process { param($Name); [pscustomobject]@{ Path = $null } }
 Expect-RepairRefusal { Invoke-OfflineIsolation Disable }
 'Explicit uninstall refuses running or unidentifiable matching processes.'
+
+# Repair entrypoint execution-policy checks (no UAC or real firewall changes).
+$repairScript = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\Repair-Isolation.ps1'))
+$repairCmd = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\Repair Isolation.cmd'))
+$repairErrors = $null
+[System.Management.Automation.Language.Parser]::ParseFile($repairScript, [ref]$tokens, [ref]$repairErrors) | Out-Null
+if ($repairErrors.Count) { throw ('Repair script parse failed: ' + ($repairErrors -join '; ')) }
+
+$repairCmdText = Get-Content -LiteralPath $repairCmd -Raw
+if ($repairCmdText -notmatch '-NoProfile\s+-ExecutionPolicy\s+RemoteSigned\s+-File\s+"%~dp0offline\\Repair-Isolation\.ps1"') {
+    throw 'Repair Isolation.cmd must invoke PowerShell with process-only RemoteSigned.'
+}
+if ($repairCmdText -match '(?i)\b(Bypass|Unrestricted)\b') {
+    throw 'Repair Isolation.cmd must not use Bypass or Unrestricted.'
+}
+
+. $repairScript
+$expectedChildArgs = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "E:\ECO Path\offline\Repair-Isolation.ps1" -Elevated'
+$actualChildArgs = Get-OfflineRepairChildArguments -ScriptPath 'E:\ECO Path\offline\Repair-Isolation.ps1'
+if ($actualChildArgs -cne $expectedChildArgs) {
+    throw "Unexpected elevated repair child arguments: $actualChildArgs"
+}
+
+$script:CapturedElevation = $null
+function Test-OfflineAdministrator { $false }
+function Start-Process {
+    param([string] $FilePath, [string] $ArgumentList, [string] $Verb, [switch] $Wait, [switch] $PassThru)
+    $script:CapturedElevation = [pscustomobject]@{
+        FilePath = $FilePath; ArgumentList = $ArgumentList; Verb = $Verb
+        Wait = $Wait.IsPresent; PassThru = $PassThru.IsPresent
+    }
+    [pscustomobject]@{ ExitCode = 0 }
+}
+$repairExit = Invoke-OfflineRepairEntry -SelfPath $repairScript
+$expectedElevatedArgs = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $repairScript + '" -Elevated'
+if ($repairExit -ne 0 -or -not $script:CapturedElevation -or
+    $script:CapturedElevation.Verb -cne 'RunAs' -or
+    -not $script:CapturedElevation.Wait -or
+    -not $script:CapturedElevation.PassThru -or
+    $script:CapturedElevation.ArgumentList -cne $expectedElevatedArgs) {
+    throw 'Elevated repair child invocation did not preserve RunAs and process-only RemoteSigned.'
+}
+'Repair entrypoint checks passed: cmd and elevated child use process-only RemoteSigned.'

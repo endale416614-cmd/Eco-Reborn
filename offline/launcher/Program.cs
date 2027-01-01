@@ -122,7 +122,7 @@ namespace EcoRebornLauncher
             {
                 ProcessStartInfo start = new ProcessStartInfo();
                 start.FileName = powershell;
-                start.Arguments = "-NoProfile -NonInteractive -File " + QuoteArgument(script);
+                start.Arguments = BuildPowerShellArguments(script);
                 start.WorkingDirectory = _root;
                 start.UseShellExecute = false;
                 start.CreateNoWindow = true;
@@ -235,6 +235,11 @@ namespace EcoRebornLauncher
             _process.ErrorDataReceived -= DrainError;
             _process.Dispose();
             _process = null;
+        }
+
+        internal static string BuildPowerShellArguments(string scriptPath)
+        {
+            return "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File " + QuoteArgument(scriptPath);
         }
 
         internal static string QuoteArgument(string value)
