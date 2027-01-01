@@ -73,6 +73,48 @@ pub struct Character {
     pub direction: u8,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedProgress {
+    pub base_level: u8,
+    pub job_level: u8,
+    pub base_exp: u32,
+    pub job_exp: u32,
+    pub stats_points: u16,
+    pub skill_points: u16,
+    pub base_stats: Option<[u16; 6]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistedVitals {
+    pub hp: u32,
+    pub max_hp: u32,
+    pub mp: u32,
+    pub max_mp: u32,
+    pub sp: u32,
+    pub max_sp: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedItem {
+    pub instance_slot: u32,
+    pub container: u8,
+    pub item_id: u32,
+    pub count: u16,
+    pub durability: u32,
+    pub identified: bool,
+}
+
+/// Consistent read-only view of an owned character and any persisted v4–v10 rows.
+/// Missing optional rows stay `None`/empty; malformed rows fail with `InvalidData`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharacterSnapshot {
+    pub character: Character,
+    pub progress: Option<PersistedProgress>,
+    pub vitals: Option<PersistedVitals>,
+    pub gold: Option<u32>,
+    pub items: Vec<PersistedItem>,
+}
+
 #[derive(Debug)]
 pub enum CreateError {
     InvalidSlot,
@@ -528,6 +570,238 @@ impl Store {
     }
 
     /// Persists map tile coordinates and octant direction for an owned character.
+    /// Reads a consistent, read-only snapshot for an owned character without
+    /// initializing or mutating any rows. Returns `NotFound` when the character
+    /// does not exist or belongs to another account, and `InvalidData` when any
+    /// present optional row violates value/type invariants.
+    pub fn character_snapshot(
+        &self,
+        account_id: u32,
+        character_id: u32,
+    ) -> io::Result<CharacterSnapshot> {
+        // Never commit: drop rolls back cleanly, guaranteeing zero writes.
+        let transaction = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let character = transaction
+            .query_row(
+                "SELECT id, account_id, slot, name, race, sex, hair, hair_color, face, map_id, x, y, direction
+                 FROM character WHERE id = ?1 AND account_id = ?2",
+                (character_id, account_id),
+                |row| {
+                    Ok(Character {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        slot: row.get(2)?,
+                        name: row.get(3)?,
+                        race: row.get(4)?,
+                        sex: row.get(5)?,
+                        hair: row.get(6)?,
+                        hair_color: row.get(7)?,
+                        face: row.get(8)?,
+                        map_id: row.get(9)?,
+                        x: row.get(10)?,
+                        y: row.get(11)?,
+                        direction: row.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "character not found"))?;
+
+        let invalid_snapshot = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let to_u8 = |v: i64| u8::try_from(v).map_err(|_| invalid_snapshot("snapshot u8 out of range"));
+        let to_u16 =
+            |v: i64| u16::try_from(v).map_err(|_| invalid_snapshot("snapshot u16 out of range"));
+        let to_u32 =
+            |v: i64| u32::try_from(v).map_err(|_| invalid_snapshot("snapshot u32 out of range"));
+
+        let progress_row: Option<(
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            [Option<i64>; 6],
+        )> = transaction
+            .query_row(
+                "SELECT base_level, job_level, base_exp, job_exp, stats_points, skill_points,
+                        base_str, base_dex, base_int, base_vit, base_agi, base_mag
+                 FROM character_novice_progress WHERE character_id = ?1",
+                [character_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        [
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
+                            row.get(11)?,
+                        ],
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let progress = match progress_row {
+            None => None,
+            Some((bl, jl, be, je, sp_pts, sk_pts, raw_stats)) => {
+                let present = raw_stats.iter().filter(|v| v.is_some()).count();
+                let base_stats = match present {
+                    0 => None,
+                    6 => Some([
+                        to_u16(raw_stats[0].unwrap())?,
+                        to_u16(raw_stats[1].unwrap())?,
+                        to_u16(raw_stats[2].unwrap())?,
+                        to_u16(raw_stats[3].unwrap())?,
+                        to_u16(raw_stats[4].unwrap())?,
+                        to_u16(raw_stats[5].unwrap())?,
+                    ]),
+                    _ => return Err(invalid_snapshot("partial novice base stats")),
+                };
+                Some(PersistedProgress {
+                    base_level: to_u8(bl)?,
+                    job_level: to_u8(jl)?,
+                    base_exp: to_u32(be)?,
+                    job_exp: to_u32(je)?,
+                    stats_points: to_u16(sp_pts)?,
+                    skill_points: to_u16(sk_pts)?,
+                    base_stats,
+                })
+            }
+        };
+
+        let vitals_row: Option<(i64, i64, i64, i64, i64, i64)> = transaction
+            .query_row(
+                "SELECT hp, max_hp, mp, max_mp, sp, max_sp
+                 FROM character_novice_status WHERE character_id = ?1",
+                [character_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let vitals = match vitals_row {
+            None => None,
+            Some((hp, max_hp, mp, max_mp, sp, max_sp)) => {
+                let hp = to_u32(hp)?;
+                let max_hp = to_u32(max_hp)?;
+                let mp = to_u32(mp)?;
+                let max_mp = to_u32(max_mp)?;
+                let sp = to_u32(sp)?;
+                let max_sp = to_u32(max_sp)?;
+                if hp > max_hp || mp > max_mp || sp > max_sp {
+                    return Err(invalid_snapshot("current vitals exceed maximum"));
+                }
+                Some(PersistedVitals {
+                    hp,
+                    max_hp,
+                    mp,
+                    max_mp,
+                    sp,
+                    max_sp,
+                })
+            }
+        };
+
+        let gold_row: Option<i64> = transaction
+            .query_row(
+                "SELECT gold FROM character_gold WHERE character_id = ?1",
+                [character_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let gold = match gold_row {
+            None => None,
+            Some(value) => {
+                let value = to_u32(value)?;
+                if value > 99_999_999 {
+                    return Err(invalid_snapshot("persisted gold exceeds bound"));
+                }
+                Some(value)
+            }
+        };
+
+        let mut items = Vec::new();
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT instance_slot, container, item_id, count, durability, identified
+             FROM character_starter_item WHERE character_id = ?1 ORDER BY instance_slot",
+            "SELECT instance_slot, container, item_id, count, durability, identified
+             FROM character_reward_item WHERE character_id = ?1 ORDER BY instance_slot",
+        ] {
+            let mut stmt = transaction.prepare(sql).map_err(sql_error)?;
+            let rows = stmt
+                .query_map([character_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(sql_error)?;
+            for row in rows {
+                let (slot, container, item_id, count, durability, identified) =
+                    row.map_err(sql_error)?;
+                let instance_slot = to_u32(slot)?;
+                let container = to_u8(container)?;
+                if !matches!(container, 2 | 11 | 12 | 16) {
+                    return Err(invalid_snapshot("invalid item container"));
+                }
+                let item_id = to_u32(item_id)?;
+                let count = to_u16(count)?;
+                if count == 0 {
+                    return Err(invalid_snapshot("item count must be positive"));
+                }
+                let durability = to_u32(durability)?;
+                let identified = match identified {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid_snapshot("invalid item identified flag")),
+                };
+                if !seen_slots.insert(instance_slot) {
+                    return Err(invalid_snapshot("duplicate item instance slot"));
+                }
+                items.push(PersistedItem {
+                    instance_slot,
+                    container,
+                    item_id,
+                    count,
+                    durability,
+                    identified,
+                });
+            }
+        }
+        items.sort_by_key(|item| item.instance_slot);
+
+        Ok(CharacterSnapshot {
+            character,
+            progress,
+            vitals,
+            gold,
+            items,
+        })
+    }
+
     pub fn update_position(
         &mut self,
         account_id: u32,
@@ -5384,5 +5658,150 @@ mod tests {
         drop(connection);
         assert!(Store::open(&unknown.file).is_err());
         assert!(!unknown.dir.join("backups").exists());
+    }
+
+    #[test]
+    fn character_snapshot_verifies_ownership_and_handles_missing_optional_rows() {
+        let db = TempDb::new();
+        let ch = {
+            let mut store = Store::open(&db.file).unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO account(id, username, password_token) VALUES (2, 'other', 'tok')",
+                    [],
+                )
+                .unwrap();
+            store.create_character(1, character(0, "Legacy")).unwrap()
+        };
+        let before = fs::read(&db.file).unwrap();
+        let store = Store::open_existing(&db.file).unwrap();
+
+        // Wrong account or nonexistent character is rejected with NotFound.
+        assert_eq!(
+            store.character_snapshot(2, ch.id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            store.character_snapshot(1, ch.id + 99).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Missing optional v4-v10 rows yield None / empty Vec (never auto-initialized).
+        let snap = store.character_snapshot(1, ch.id).unwrap();
+        assert_eq!(snap.character.id, ch.id);
+        assert_eq!(snap.progress, None);
+        assert_eq!(snap.vitals, None);
+        assert_eq!(snap.gold, None);
+        assert!(snap.items.is_empty());
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+    }
+
+    #[test]
+    fn character_snapshot_reads_populated_progress_vitals_gold_and_items() {
+        let db = TempDb::new();
+        let ch = {
+            let mut store = Store::open(&db.file).unwrap();
+            let ch = store.create_character(1, character(0, "Hero")).unwrap();
+            store.initialize_novice_progress(1, ch.id).unwrap();
+            store
+                .initialize_novice_base_stats(1, ch.id, NOVICE_BASE_STATS)
+                .unwrap();
+            store
+                .initialize_starter_inventory(1, ch.id, STARTER_ITEMS)
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO character_novice_status
+                     VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20013003, 0, 86, 86, 40, 40, 34, 34)",
+                    [ch.id],
+                )
+                .unwrap();
+            store.initialize_gold(1, ch.id, 12_345).unwrap();
+            ch
+        };
+        let before = fs::read(&db.file).unwrap();
+        let store = Store::open_existing(&db.file).unwrap();
+        let snap = store.character_snapshot(1, ch.id).unwrap();
+        assert_eq!(
+            snap.progress,
+            Some(PersistedProgress {
+                base_level: 1,
+                job_level: 1,
+                base_exp: 0,
+                job_exp: 0,
+                stats_points: 2,
+                skill_points: 3,
+                base_stats: Some([8, 3, 3, 10, 4, 3]),
+            })
+        );
+        assert_eq!(
+            snap.vitals,
+            Some(PersistedVitals {
+                hp: 86,
+                max_hp: 86,
+                mp: 40,
+                max_mp: 40,
+                sp: 34,
+                max_sp: 34,
+            })
+        );
+        assert_eq!(snap.gold, Some(12_345));
+        assert_eq!(snap.items.len(), 5);
+        assert_eq!(snap.items[0].instance_slot, 1);
+        assert_eq!(snap.items[0].item_id, STARTER_ITEMS[ch.race as usize][ch.sex as usize][0]);
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+    }
+
+    #[test]
+    fn character_snapshot_distinguishes_invalid_data_from_missing_data() {
+        let db = TempDb::new();
+        let (store, ch) = {
+            let mut store = Store::open(&db.file).unwrap();
+            let ch = store.create_character(1, character(0, "BadRow")).unwrap();
+            store.initialize_novice_progress(1, ch.id).unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE character_novice_progress SET base_str = 8 WHERE character_id = ?1",
+                    [ch.id],
+                )
+                .unwrap();
+            (store, ch)
+        };
+        let before = fs::read(&db.file).unwrap();
+        // Partial NULL base stats must fail with InvalidData, not return None.
+        assert_eq!(
+            store.character_snapshot(1, ch.id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+
+        // Inject hp > max_hp in character_novice_status.
+        let db2 = TempDb::new();
+        let (store2, ch2) = {
+            let mut store = Store::open(&db2.file).unwrap();
+            let ch2 = store.create_character(1, character(0, "BadHP")).unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO character_novice_status
+                     VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20013003, 0, 120, 100, 10, 10, 10, 10)",
+                    [ch2.id],
+                )
+                .unwrap();
+            (store, ch2)
+        };
+        let before2 = fs::read(&db2.file).unwrap();
+        assert_eq!(
+            store2.character_snapshot(1, ch2.id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(store2);
+        assert_eq!(fs::read(&db2.file).unwrap(), before2);
     }
 }

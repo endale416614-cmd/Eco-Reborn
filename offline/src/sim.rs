@@ -306,6 +306,42 @@ impl Simulation {
         self.tick_count
     }
 
+    /// Clears all session-scoped runtime state (actors, party, threat tables)
+    /// while preserving the monotonic simulation tick counter.
+    pub fn reset_session(&mut self) {
+        self.actors = ActorRegistry::new();
+        self.party = None;
+        self.threats.clear();
+    }
+
+    /// Initializes a clean single-player session for the authenticated
+    /// protagonist, wiping any prior actors, companions, or threat entries.
+    pub fn enter_character(
+        &mut self,
+        map_id: u32,
+        x: u8,
+        y: u8,
+        direction: u8,
+        vitals: Option<Vitals>,
+    ) -> ActorId {
+        self.reset_session();
+        let leader = self
+            .actors
+            .insert_player(map_id, x, y, direction, vitals);
+        self.party = Some(PartyState::new_solo(leader));
+        leader
+    }
+
+    /// Keeps the active protagonist actor's map/position/direction in sync.
+    pub fn sync_player_position(&mut self, map_id: u32, x: u8, y: u8, direction: u8) {
+        if let Some(actor) = self.actors.get_mut(ActorId(PLAYER_ACTOR_ID)) {
+            actor.map_id = map_id;
+            actor.x = x;
+            actor.y = y;
+            actor.direction = direction;
+        }
+    }
+
     /// Advances the fixed-timestep accumulator by `dt` and returns how many
     /// simulation ticks fired (capped at `MAX_TICKS_PER_STEP` per call).
     pub fn step(&mut self, dt: Duration) -> u64 {
@@ -429,5 +465,45 @@ mod tests {
         assert!(!party.remove_companion(c2));
         assert!(party.add_companion(c4));
         assert_eq!(party.members(), vec![leader, c1, c4, c3]);
+    }
+
+    #[test]
+    fn session_reset_and_reentry_clear_stale_actors_party_and_threats() {
+        let mut sim = Simulation::new();
+        let ticks = sim.step(Duration::from_millis(250));
+        assert_eq!(ticks, 2);
+
+        let leader = sim.enter_character(20_013_003, 63, 58, 0, None);
+        let ally = sim
+            .actors
+            .spawn(ActorKind::Companion, Faction::Party, 20_013_003, 62, 58, 0, None)
+            .unwrap();
+        let mob = sim
+            .actors
+            .spawn(ActorKind::Monster, Faction::Hostile, 20_013_003, 61, 60, 0, None)
+            .unwrap();
+        assert!(sim.party.as_mut().unwrap().add_companion(ally));
+        sim.threats.entry(mob).or_default().add_threat(leader, 25);
+
+        sim.sync_player_position(10_023_000, 130, 139, 4);
+        let player = sim.actors.get(leader).unwrap();
+        assert_eq!((player.map_id, player.x, player.y, player.direction), (10_023_000, 130, 139, 4));
+
+        // Re-entering clears stale companion, monster, and threat entries.
+        let reentered = sim.enter_character(10_023_000, 131, 139, 2, None);
+        assert_eq!(reentered, leader);
+        assert_eq!(sim.actors.len(), 1);
+        assert!(sim.actors.get(ally).is_none());
+        assert!(sim.actors.get(mob).is_none());
+        assert!(sim.threats.is_empty());
+        assert_eq!(sim.party.as_ref().unwrap().active_count(), 1);
+        assert_eq!(sim.tick_count(), 2);
+
+        // Full session reset leaves no active actors or party.
+        sim.reset_session();
+        assert!(sim.actors.is_empty());
+        assert!(sim.party.is_none());
+        assert!(sim.threats.is_empty());
+        assert_eq!(sim.tick_count(), 2);
     }
 }

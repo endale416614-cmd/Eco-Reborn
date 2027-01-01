@@ -730,7 +730,6 @@ fn serve_with_idle_timeout(
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(idle_timeout))?;
     let mut connection = Connection::with_role(store, role, maps);
-    let mut simulation = (role == ServerRole::Map).then(sim::Simulation::new);
     let mut last_activity = Instant::now();
     let mut last_tick = Instant::now();
     let mut input = [0u8; 4096];
@@ -749,17 +748,19 @@ fn serve_with_idle_timeout(
                 if last_activity.elapsed() >= idle_timeout {
                     return Err(error);
                 }
-                if let Some(sim) = simulation.as_mut() {
-                    let now = Instant::now();
-                    let _ = sim.step(now.saturating_duration_since(last_tick));
-                    last_tick = now;
-                }
+                let now = Instant::now();
+                let _ = connection.step_simulation(now.saturating_duration_since(last_tick));
+                last_tick = now;
                 continue;
             }
             Err(error) => return Err(error),
         };
         if count == 0 {
-            return Ok(simulation.as_ref().map_or(0, sim::Simulation::tick_count));
+            return Ok(if role == ServerRole::Map {
+                connection.simulation_ticks()
+            } else {
+                0
+            });
         }
         last_activity = Instant::now();
         buffered.extend_from_slice(&input[..count]);
@@ -773,15 +774,19 @@ fn serve_with_idle_timeout(
                         stream.write_all(&reply)?;
                     }
                     if connection.should_close() {
-                        return Ok(simulation.as_ref().map_or(0, sim::Simulation::tick_count));
+                        return Ok(if role == ServerRole::Map {
+                            connection.simulation_ticks()
+                        } else {
+                            0
+                        });
                     }
                 }
                 Some(_) | None => break,
             }
         }
-        if let Some(sim) = simulation.as_mut() {
+        if role == ServerRole::Map {
             let now = Instant::now();
-            let _ = sim.step(now.saturating_duration_since(last_tick));
+            let _ = connection.step_simulation(now.saturating_duration_since(last_tick));
             last_tick = now;
         }
         if buffered.len() > MAX_PACKET_SIZE + 8 {
