@@ -1,90 +1,56 @@
-# Technical Design Document (DESIGN) — Eco-Reborn (Solo Edition)
+# Eco-Reborn Solo — technical design
 
-> **Status:** Revised draft for review (2027-01-01). Grounded in audited code at commit `200b315`.
-> **Guiding rule:** Preserve the 2017 Japanese `eco.exe` (v1.239.0.1) client and local SQLite saves. Do not switch engines or patch client binaries without a demonstrated blocker and explicit approval. All real-client packet checks below are **`[BLOCKED ON PHASE 0A]`** until the client baseline is completed.
+Use this when changing architecture or persistence. [PRD.md](PRD.md) owns scope and order; [PROGRESS.md](PROGRESS.md) owns what is implemented/tested. Never infer real-client support from a source abstraction.
 
----
-
-## 1. System Architecture
+## Existing runtime, not a replacement engine
 
 ```text
-Eco Reborn.exe (C# WinForms, single-instance mutex)
-  └─► Start-EcoReborn.ps1 (standard-user wrapper; path/integrity/firewall checks; reports)
-        ├─► eco-reborn.exe serve-world 17831  (Gate: auth + server list -> 127.0.0.1:17832)
-        ├─► eco-reborn.exe serve-login 17832  (Login: auth + char CRUD/select -> 127.0.0.1:17833)
-        ├─► eco-reborn.exe serve-map   17833  (Map: tick simulation, packets, world state)
-        │       └── all 3 share ──► offline/saves/world.sqlite (busy_timeout=5s)
-        ├─► eco_jp/eco.exe (2017-08-31, firewalled off non-loopback via Set-RebornIsolation.ps1)
-        └─► offline/target/eco-window.exe (borderless watch helper, optional)
+Eco Reborn.exe (C# WinForms, single-instance)
+  -> Start-EcoReborn.ps1 (normal user; path, integrity, loopback and firewall gates)
+       -> eco-reborn.exe serve-world 17831
+       -> eco-reborn.exe serve-login 17832
+       -> eco-reborn.exe serve-map   17833
+          -> shared offline/saves/world.sqlite
+       -> eco_jp/eco.exe
+       -> optional eco-window.exe
 ```
 
-### Runtime Evolution & Small-Map Scope (Phase 0B)
-Today, `offline/src/main.rs:530` runs a **single-threaded sequential blocking loop** (`for stream in listener.incoming()`), handling one connection at a time with 120 s socket timeouts. In **Phase 0B**:
-- Evolve `serve-map` into a **tick-driven loopback simulation loop** (fixed-timestep tick at ~100 ms / 10 Hz decoupled from TCP I/O) while keeping `serve-world` and `serve-login` lightweight on `127.0.0.1`.
-- Load **only a small connected technical test map set** (`20013003.map` GM/start room + `10023000.map` Up Town hub, plus 1–2 adjacent maps) — explicitly distinguished from canonical opening-story locations ([docs/LORE.md §6](docs/LORE.md)). Expand maps progressively per chapter/region; keep story-essential dungeons in Phases 3–4 and defer non-story bulk 747-map loading to **Phase 5**.
-- Replace hardcoded `PLAYER_ACTOR_ID = 16` (`map.rs:15`) immediately with a **party-ready actor registry** (`offline/src/sim.rs`, see §3).
+All services bind to 127.0.0.1. The original client stays unmodified. See [security policy](SECURITY.md), [client trust](offline/security/README.md) and [approval gate](AGENTS.md#hard-boundaries). Preserve launcher exit-code parity (3 isolation, 4 integrity, 5 elevated), private allowlisted reports and fail-closed path/integrity/firewall checks. Do not expose the services even for testing. Application firewall rules are not a sandbox.
 
----
+## Simulation and protocol seam
 
-## 2. Original 2017 Client Limitations & Mitigations
+- Reuse `main.rs::serve_with_idle_timeout` (map read timeout bounded by tick interval; elapsed-time stepping both during idle and traffic; finite idle expiry, bounded input). The accept loop remains sequential; no general multiplayer/server rewrite. Do not claim continuous autonomous combat or asynchronous TCP just because ticks exist.
+- `protocol.rs::Connection` owns a `sim::Simulation` and character snapshot per connection, initializes them on map entry, synchronizes accepted movement, and resets state when the character/session changes. Keep network framing and accepted packet behavior unchanged until specific evidence warrants a change. See [protocol-evidence](.agents/skills/protocol-evidence/SKILL.md).
+- `sim.rs`: 100 ms fixed-timestep accumulator (bounded catch-up), `ActorRegistry` with opaque ActorId distinct from persistent character IDs, reserved current wire player ID, ActorKind/Faction/Vitals, TargetRef, ThreatTable, PartyState (leader + 3 optional slots), PortalTable and swept-move helper. Retain compatible wire IDs; don't invent layouts for companions or new actors.
+- `terrain.rs` owns walkability/map data. Only the two technical maps 20013003 and 10023000 are loaded by default. PortalTable/validate_swept_move are source helpers; verify actual route/wire behavior before using them live. Do not import the world to fix one portal.
+- Simulation owns combat/actor state. Protocol translates verified requests to domain actions and domain results to confirmed packets. Store owns durable state. For Phase 1 implement only the needed action and output; no speculative feature framework.
 
-Every constraint below was verified in the repository source audit:
+## Durable state and migration
 
-| Constraint / Drift | Source Evidence | Mitigation |
-|---|---|---|
-| Proprietary `eco.exe` (no source, no binary patches) | `README.md`, `SECURITY.md` | Drive behavior through server packets + reversible data tables; UI/HUD and point-and-click input stay native. |
-| `0x01ff` Mode2 tail diverges from 2017 EcoServerEmulator | `offline/src/map.rs:289-299, 524-563` | Keep observed reader order (byte array 4th var, `Unknown9..13`, `ShowTinyIcon`, `DailyDungeonCleared`, `Unknown_[4]`). |
-| `0x0028` slot marker requires `0xFF` (occupied) / `0x00` (empty) | `offline/src/protocol.rs:931-933` | Preserve current byte semantics. |
-| `0x002a` sends `character_id = 0`; `0x00dd` requires status `1` | `offline/src/protocol.rs:469-495` | Rely on prior `0x00a7` selection; return `[1, 1, 0]` on `0x00dd`. |
-| Full 16-byte zero padding on aligned encrypted frames | `offline/src/protocol.rs:1103-1108` | Keep `padding_accepted` range `0..=16`. |
-| Unverified map-load speed `420`, mob actor schema, quest UI, and party HUD packets | `map.rs:54-57`, `world.rs:171` | Confirm individually via traced real-client sessions (`eco_debug.py trace`) **`[BLOCKED ON PHASE 0A]`** before scaling. |
-| Destination-only movement validation | `protocol.rs:592` | Add swept collision/bounds checks in Phase 0B tick simulation. |
-| Possession UI remains visible in `eco.exe` | `map.rs:272-285` | Keep `HyouiTarget = u32::MAX`, `HyouiPart = 255`; refuse possession opcodes cleanly with an English message so the client never locks. |
-| Localization limits: CP932, fixed UI widths, `strtable.csv` parse boundary after line 419, hardcoded `eco.exe` strings, baked image text | `offline/translations/README.md`, `Build-EnglishUi.py` | Keep English strings CP932-safe and within UI width limits; document untranslatable strings honestly. |
+- Reuse `store.rs` (schema v10 at this baseline, exclusive forward migrations, foreign keys, 5-second busy timeout, integrity/type/ownership/row checks). Unknown versions and corrupt inputs fail closed.
+- Existing `backup_before_migration` uses SQLite VACUUM INTO for a self-contained consistent snapshot including committed WAL data, with unique names under `<save-parent>/backups/<save-name>.v<version>.bak`. Preserve this fail-closed path; never copy a live sqlite file by itself. Verify restore, non-overwrite, rollback and path boundary when touching migrations.
+- `character_snapshot` reads existing persisted progress/stats/inventory/gold as optional known values; absence is not zero or a permission to fabricate defaults. Live rendering and generalized writes are still incomplete. Reuse current validators and transactions; only add required tables/columns once the slice proves need. Preserve existing rows, legacy unknowns and character ownership.
+- Quest lifecycle and reward transactions are deliberately narrow source-tested primitives; extend them to the verified quest only after reviewing their fixture-specific constraints. Ensure flags, reward state, inventory/gold/EXP and relog cannot double-grant or partially apply. Death, logout, failed action and interrupted writes preserve consistent progress.
 
----
+## Native-client observations and guardrails
 
-## 3. Party-Ready Core Interfaces, Combat & 4-Person AI Party
+Existing code encodes prior interoperability assumptions (map-entry packet tail, occupied-slot semantics, login/selection reply sequence, frame handling). Preserve regression-tested bytes; consult current code/tests rather than maintaining a second packet spec here. These assumptions are not a fresh live validation of Fer's client. The [Phase 0A checklist](docs/PHASE-0A-CHECKLIST.md) specifies required verification of event open/show/close, inventory and stat rendering, speed, warp sequence, combat/quest UI and party HUD.
 
-### Designed Into Core From Phase 0B (No Rewrites Later)
-Even though the minimal AI-party prototype activates in **Phase 2** (and full polish lands in **Phase 4**), **Phase 0B** establishes three small, clean abstractions in `offline/src/sim.rs` so Phase 1 combat and Phases 3–4 scaling never assume a single player:
+New wire integration requires role/direction, field evidence and expected client reaction. Unknown fields remain explicitly unverified. No guessed packets, packet-layout copying divorced from client version, or protocol/cryptography redesign. Preserve read limits, loopback binding, owner checks and privacy. Native client operations stay **[BLOCKED ON PHASE 0A]** until approved.
 
-1. **Actor Identity (`ActorRegistry`):** Replaces `PLAYER_ACTOR_ID = 16` with opaque `ActorId(u32)` entries carrying:
-   - `ActorKind::{Player, Companion, Monster, Npc}`
-   - `Faction::{Party, Hostile, Neutral}`
-   - Map ID, tile position, direction, speed, vitals, status/buffs, and visibility scope.
-2. **Targeting, Threat & Combat Interface:** Every combat action (`Attack`, `SkillCast`, `ApplyDamage`, `ApplyHeal`, `Downed`, `Revived`) accepts `source: ActorId` and `target: TargetRef` (`Actor(ActorId) | Ground { map_id, x, y }`). Monsters maintain a generic `ThreatTable` keyed by `ActorId` (never hardcoded to "the player") so taunts, aggro transfers, and companion assists work natively when Phase 2 plugs in.
-3. **4-Slot Party Roster (`PartyState`):** Holds `leader: ActorId`, `companions: [Option<ActorId>; 3]`, and `tactic: PartyTactic`. Phases 0B–1 populate `[None, None, None]` (effective party size = 1); Phase 2 fills the 3 slots with minimal AI companions so Phases 3–4 are balanced around the 4-person party.
+## Story actions and text
 
-### Phase 1 — Vertical Slice Combat
-- **Authoritative server tick:** Monster positions, aggro, chase, leash, attack cooldowns, buff durations, and respawn timers run on `serve-map`'s tick loop.
-- **Vertical slice first (Phase 1):** Verify spawn/appear/attack/damage/death/EXP/drop packets on a single canonical opening encounter **`[BLOCKED ON PHASE 0A]`** before scaling regional `Spawns/` (242 files, 4,421 spawns) and `MobAI.xml` in Phase 3.
-- **Data-driven rules:** SagaECO `StatusFactory` and damage/hit/crit formulas re-implemented in Rust (no C# code copied), scaled by `offline/data/rates.txt`. Death revives safely at home point.
+- Use existing `quest.rs`, `quest_rewards.rs`, `progression.rs`, `world.rs`, `starter_catalog.rs`, `content.rs` and `store.rs` before adding systems. The fixture quest/monster IDs are technical references, not an opening-canon commitment.
+- The proposed small EcoScript domain runner expresses just the verified opening conversation/choice, condition/flag, quest, reward and transition actions. Extend verbs when the next playable slice needs them, not an upfront whole C# script converter. Reference source behavior independently with license/provenance; no GPL C# copy.
+- English table localization uses exact source cell IDs, source archive checks, CP932 and control-token order; reviewed-batches.json pins included rows. Existing tools build staged tables; install with backup and separate approval only. Use [English localization](.agents/skills/english-localization/SKILL.md).
+- Possession is lore, not a mechanic. Preserve empty native possession fields (HyouiTarget = u32::MAX, HyouiPart = 255) and verify a harmless refusal/return-to-control before enabling a relevant interaction. No guessed handler or soft-lock.
 
-### Phase 2 (Minimal Prototype) & Phase 4 (Full Polish) — Four-Person AI Party
-> Packet schemas for PC/Partner appearance on companions, native party HUD updates, and party-chat bubbles must be trace-verified **`[BLOCKED ON PHASE 0A]`** before live client integration.
+## Combat and party evolution
 
-- **Phase 2 Minimal Prototype (immediately after Phase 1):** 3 persistent server-driven companions plugging into `sim.rs` (`FollowFormation`, `EngageAssist`, basic heal, warp-sync, downed/revived, basic `/party focus|defensive|aggressive|regroup` controls) so all Phases 3–4 combat, quests, and story-essential dungeons are balanced around a 4-person party.
-- **Phase 4 Full FFXV-Inspired Polish:** Customizable Tank / Healer / DPS / Support roles, jobs, gear, full `RoleSkillPriority` (Heal/Revive → Taunt/Guard → Buff → DPS skill → Basic attack), `/party skills on|off`, `/party banter on|off`, and cooldown-gated lore-safe contextual banter lines via native party/local chat.
+Phase 1: one observed encounter on a verified route. Server owns targeting, damage, cooldown, recovery and rewards; start with current actor IDs/threat and tested rules. Technical combat tests use deterministic fixtures until exact live evidence is established.
 
----
+Phase 2: immediately after first playable slice, instantiate three minimal AI companions using current roster. Keep Follow/Assist/Heal/Downed/Regroup states and map sync simple. Add durable companion state only when needed, and verify native appearance/HUD capability first. Phase 3–4 balance progression, encounters and story dungeons around this party; expand roles/skills/gear and optional lore-safe banter later. Tuning values are candidate requirements in PRD, not implemented rate settings. Development-only cheats must not become the normal route through a fight.
 
-## 4. Save / Load Architecture (`offline/src/store.rs`)
+## Verification seam
 
-- **Current state:** Bundled `rusqlite`, `SCHEMA_VERSION = 10`, `PRAGMA foreign_keys = ON`, `busy_timeout(5s)`. Every open runs `PRAGMA quick_check`, `PRAGMA foreign_key_check`, and strict row/type validation; migrations run inside `TransactionBehavior::Exclusive`.
-- **Current gap:** Live `protocol.rs` reads/writes only v1–v2 tables (`account`, `character`). Tables v3–v10 are CLI/test-only today.
-- **Forward-only evolution:**
-  1. **Automatic pre-migration backup:** Copy `world.sqlite` to `offline/backups/world-v<old>-<timestamp>.sqlite` before any upgrade (atomic write, verify copy).
-  2. **Phase 0B live wiring:** Generalize v3–v10 tables (additive v11+ migration removing hardcoded `job=0` / `map_id=20013003` / `item_id=60060000` single-fixture limits) while keeping strict validation and rollback tests.
-  3. **Additive future tables:** `character_flag` (Phase 1+ story/EcoScript), `companion` (Phase 2 minimal prototype, expanded in Phase 4), `character_skill` / `character_buff` (Phase 4).
-  4. **Fail-closed safety:** Unknown `user_version` or failed integrity checks abort without modifying the save file.
-
----
-
-## 5. UX, Progression, Quest & Optional Systems Architecture
-
-- **Launcher & Display UX:** Single-instance `Eco Reborn.exe` runs `Start-EcoReborn.ps1` hidden, waits for `ECO_LAUNCHER_CLIENT_STARTED`, hides splash, and maps exit codes `3` (isolation), `4` (integrity), and `5` (elevated launch) to generic actionable dialogs. `offline/launcher-settings.txt` toggles `borderless` (`eco-window.exe`) vs. `windowed`.
-- **Diagnostics & Privacy:** Session reports (`offline/reports/session-<guid>.txt`) import only allowlisted `ECO_EVENT` lines (max 2,000) — never credentials, names, IPs, paths, or raw client data. Opt-in packet tracing requires `research/local-trace/ENABLED`.
-- **Progression, Rates & Dev-Only Tools:** Plain-text `offline/data/rates.txt` (`key = value`) controls solo/4-person party multipliers (default: EXP ×3, drops ×2, gold ×2, quest rewards ×2) without rebuilding. Chat cheats (`/godmode`, `/killall`, `/freebies`) are strictly **development-only tools**, not player progression features.
-- **Quest & NPC Architecture (`EcoScript`):** Minimal interpreter first for the Phase 1 canonical opening vertical slice; scale to the C#→EcoScript converter (40 core APIs) in Phase 3, keeping English dialogue anchored to exact Japanese source text and matching item/NPC names to client tables.
-- **Story-Essential vs. Optional Systems:** Story-essential dungeons (e.g., Ancient Ark, Infinite Corridor, chronicle climax instances) stay in **Main Story Restoration (Phases 3–4)**. Deferred optional systems (**Phase 5**): free permanent Cash Shop (`ECOShop.xml`, price `0`, time limits stripped, missing IDs audited), DEM Chip Shop (`ChipShop.xml`), remaining non-story maps of the 747 total, optional side dungeons, crafting, pets/partners, marionettes, flying garden, theater, and fishing.
+Use the [regression-testing skill](.agents/skills/regression-testing/SKILL.md) for existing Rust, synthetic loopback, Python and Windows mock entry points. Tests need no proprietary client; native play and screenshots remain separately approved. Choose one integrator for changes that cross simulation, protocol and store, and add focused tests at that seam before running broad checks. No second architecture/framework, unnecessary dependency or CI replacement just to organize the work.

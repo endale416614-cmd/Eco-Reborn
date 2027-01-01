@@ -5,8 +5,7 @@ to the final Japanese game client, so the game can be played again after the off
 2017. Everything runs on your own PC: the servers listen on `127.0.0.1` only and the client is firewalled off from the
 internet.
 
-> **Early development.** You can log in, create characters, enter Up Town and walk around, and your position and
-> characters are saved. NPCs, shops, monsters, combat and quests are not in yet. See [Roadmap](#roadmap).
+> **Early development.** Source-only foundations cover login, character creation, technical map movement, save safety and party-ready simulation. The trusted real-client baseline is pending; NPCs, live combat and story are not yet restored. See [PROGRESS.md](PROGRESS.md).
 
 ## Game client
 
@@ -45,13 +44,12 @@ Close the elevated repair window before playing. Never disable Defender/firewall
 The firewall only blocks the listed programs, not arbitrary child processes, and is not a sandbox.
 
 The launcher starts the three local servers, starts the game, and shuts everything down when you quit. Your save is
-`offline/saves/world.sqlite`. Each session writes a plain-text report to `offline/reports/`; attach the newest one
-when you report a bug.
+`offline/saves/world.sqlite`. Each session writes a privacy-safe report to `offline/reports/`. Review it before sharing; never attach raw traces, client files or saves.
 
 ### English text
 
 The client is Japanese. `offline/translations/en/` holds about 6,000 reviewed English interface strings and item
-names. With the game closed, run:
+names. After the trusted-client gate clears, and with the game closed and separate installation approval, run:
 
 ```powershell
 powershell -NoProfile -File offline/tools/Install-English.ps1
@@ -61,41 +59,20 @@ It checks that the client tables are the unmodified originals, builds the Englis
 originals are copied to `offline/backups/english-<time>/` first; copy them back to undo. Long item descriptions and NPC
 dialogue are still Japanese.
 
-## Vision
+## Vision and roadmap
 
-Make ECO fully playable again, in English, with your characters and progress kept on your own PC. In order of
-priority:
+Preserve ECO's original story and point-and-click feel as a private, fully offline single-player RPG. First establish the
+trusted native-client baseline and one playable canonical opening sequence. Immediately afterward prototype three AI
+companions alongside the protagonist; expand the story, essential dungeons, localized text and gameplay one tested
+slice at a time. Possession gameplay and online/co-op play are out of scope. Optional MMO features come later.
 
-1. Playable: NPCs, shops, monsters, quests, skills and jobs, then dungeons and the rest of the world.
-2. English: the whole game readable in English, interface first, then items, quests and NPC dialogue.
-3. Quality of life: solo-friendly rates, a free cash shop, small fixes shaped by player feedback.
-4. Co-op over your home network, not an MMORPG: your character is a save on your PC that can visit a friend's game
-   and come back with what it earned.
-5. Modding: stable data formats that players can change and extend.
+- [PROGRESS.md](PROGRESS.md): verified current state, blocked items and next action
+- [PRD.md](PRD.md): current product requirements and sole roadmap
+- [DESIGN.md](DESIGN.md): architecture and implementation contract
+- [AGENTS.md](AGENTS.md): lean development workflow, security gates and reusable skills
 
-Own your game. Own your character. Keep your progress. The full plan is in [VISION.md](VISION.md).
-
-## What works now
-
-- One-click launcher with firewall isolation checks, session reports and clean shutdown.
-- Login, character list, character creation (race, gender, appearance, starter clothes).
-- Up Town and the starting map: map entry, walking (blocked tiles are refused), position saved on logout.
-- Base stats, HP/MP/SP and the stat preview from SagaECO's formulas; level, job and EXP display.
-- Chat test commands: `/help`, `/unstuck`, `/godmode`, `/killall`, `/freebies`.
-- About 6,000 English interface strings and item names.
-
-## Roadmap
-
-The work is split into phases in [offline/docs/RESTORATION-PLAN.md](offline/docs/RESTORATION-PLAN.md):
-
-| Phase | Content |
-|---|---|
-| 0 | Foundations: inventory and items, NPC talk, portals and map changes, character stats |
-| 1 | NPC scripts, NPC shops, the cash shop (every item free) |
-| 2 | Monsters, combat, EXP and drops |
-| 3 | Quests |
-| 4 | Jobs and skills |
-| 5 | Dungeons, crafting, pets, flying garden and the rest of the world |
+The historical upstream [vision](VISION.md) and [restoration plan](offline/docs/RESTORATION-PLAN.md) are references,
+not the implementation order for this solo adaptation. Source/fixture tests do not prove native client playability.
 
 ## Repository layout
 

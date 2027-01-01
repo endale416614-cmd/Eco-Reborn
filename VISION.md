@@ -1,5 +1,7 @@
 # Project Vision
 
+> **Historical upstream document.** The private Solo adaptation follows [PRD.md](PRD.md) and [PROGRESS.md](PROGRESS.md). Co-op, external servers and multiplayer are out of scope; optional systems below are deferred. The original vision is retained for historical context.
+
 My goal is to make Emil Chronicle Online fully playable again and give players full control over their game,
 characters and progress.
 
