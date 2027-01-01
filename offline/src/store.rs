@@ -132,30 +132,47 @@ impl Store {
             Err(error) => return Err(error),
         };
         let connection = Connection::open(path).map_err(sql_error)?;
-        Self::initialize_or_validate(connection, is_new)
+        Self::initialize_or_validate(connection, is_new, Some(path))
     }
 
     /// Opens an existing save without creating the file or its parent directory.
     pub fn open_existing(path: &Path) -> io::Result<Self> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(sql_error)?;
-        Self::initialize_or_validate(connection, false)
+        Self::initialize_or_validate(connection, false, Some(path))
     }
 
     /// Creates an isolated in-memory store using the same schema and demo account.
     #[cfg(test)]
     pub fn in_memory() -> io::Result<Self> {
         let connection = Connection::open_in_memory().map_err(sql_error)?;
-        Self::initialize_or_validate(connection, true)
+        Self::initialize_or_validate(connection, true, None)
     }
 
-    fn initialize_or_validate(mut connection: Connection, is_new: bool) -> io::Result<Self> {
+    fn initialize_or_validate(
+        mut connection: Connection,
+        is_new: bool,
+        file_path: Option<&Path>,
+    ) -> io::Result<Self> {
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(sql_error)?;
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(sql_error)?;
+
+        // Back up an existing on-disk save using a consistent SQLite snapshot
+        // (including committed WAL frames) before running any forward migration.
+        if !is_new {
+            if let Some(path) = file_path {
+                let current_version: i64 = connection
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(sql_error)?;
+                if (1..SCHEMA_VERSION).contains(&current_version) {
+                    backup_before_migration(&connection, path, current_version)?;
+                }
+            }
+        }
 
         // Serialize schema checks and creation against any other opener.
         let transaction = connection
@@ -2171,6 +2188,58 @@ fn validate_character(input: &NewCharacter) -> Result<(), CreateError> {
 
 fn create_storage(error: rusqlite::Error) -> CreateError {
     CreateError::Storage(sql_error(error))
+}
+
+/// Creates a self-contained, consistent SQLite snapshot backup (including any
+/// committed WAL frames) in `<parent>/backups/<name>.v<version>.bak` before
+/// migrating an existing on-disk database. Never overwrites existing backups
+/// and fails closed before any migration executes if the backup cannot be made.
+fn backup_before_migration(connection: &Connection, path: &Path, version: i64) -> io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid save filename"))?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup_dir = parent.join("backups");
+    fs::create_dir_all(&backup_dir)?;
+
+    const MAX_SUFFIX_ATTEMPTS: u32 = 64;
+    for suffix in 0..MAX_SUFFIX_ATTEMPTS {
+        let name = if suffix == 0 {
+            format!("{file_name}.v{version}.bak")
+        } else {
+            format!("{file_name}.v{version}-{suffix}.bak")
+        };
+        let target = backup_dir.join(name);
+        if target.exists() {
+            continue;
+        }
+        let target_str = target
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 backup path"))?;
+        match connection.execute("VACUUM INTO ?1", [target_str]) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                // Retry only if a concurrent opener claimed this filename first.
+                let message = error.to_string().to_ascii_lowercase();
+                if message.contains("output file already exists") || target.exists() {
+                    if !message.contains("output file already exists") {
+                        return Err(sql_error(error));
+                    }
+                    continue;
+                }
+                let _ = fs::remove_file(&target);
+                return Err(sql_error(error));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "backup filename limit reached",
+    ))
 }
 
 fn sql_error(error: rusqlite::Error) -> io::Error {
@@ -5170,5 +5239,150 @@ mod tests {
             Err(CreateError::InvalidAppearance)
         ));
         store.create_character(1, character(0, "😀😀")).unwrap(); // four UTF-16 units
+    }
+
+    fn seed_v1_save(path: &Path, wal_mode: bool) {
+        let connection = Connection::open(path).unwrap();
+        if wal_mode {
+            let mode: String = connection
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        connection
+            .execute_batch(
+                "CREATE TABLE account (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_token TEXT NOT NULL);
+                 INSERT INTO account VALUES (1, 'test', '96e79218965eb72c92a549dd5a330112');
+                 CREATE TABLE character (
+                     id INTEGER PRIMARY KEY,
+                     account_id INTEGER NOT NULL REFERENCES account(id),
+                     slot INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     race INTEGER NOT NULL,
+                     sex INTEGER NOT NULL,
+                     hair INTEGER NOT NULL,
+                     hair_color INTEGER NOT NULL,
+                     face INTEGER NOT NULL,
+                     map_id INTEGER NOT NULL,
+                     UNIQUE(account_id, slot),
+                     UNIQUE(name)
+                 );
+                 INSERT INTO character VALUES (1, 1, 0, 'WalHero', 0, 0, 1, 2, 3, 20013003);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        if wal_mode {
+            // Keep committed WAL frames active without checkpointing into the main DB.
+            let wal_exists = path.with_extension("db-wal").exists()
+                || Path::new(&format!("{}-wal", path.display())).exists();
+            assert!(wal_exists, "expected active WAL sidecar before backup");
+        }
+    }
+
+    #[test]
+    fn migrating_wal_save_creates_consistent_restorable_backup() {
+        let db = TempDb::new();
+        let wal_holder = Connection::open(&db.file).unwrap();
+        seed_v1_save(&db.file, true);
+
+        // Migrate while WAL connection remains open (simulates live concurrent WAL reader/holder).
+        let migrated = Store::open_existing(&db.file).unwrap();
+        assert_eq!(migrated.characters(1).unwrap()[0].name, "WalHero");
+        drop(migrated);
+        drop(wal_holder);
+
+        let backup = db.dir.join("backups").join("save.db.v1.bak");
+        assert!(backup.is_file(), "expected pre-migration snapshot backup");
+
+        // Restore snapshot into a clean directory with NO -wal/-shm sidecars.
+        let restore_dir = TempDb::new();
+        let restored_path = restore_dir.dir.join("restored.db");
+        fs::copy(&backup, &restored_path).unwrap();
+
+        let check = Connection::open(&restored_path).unwrap();
+        let integrity: String = check
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let name: String = check
+            .query_row("SELECT name FROM character WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "WalHero");
+        drop(check);
+
+        // Restored v1 snapshot migrates cleanly on its own.
+        let restored = Store::open_existing(&restored_path).unwrap();
+        assert_eq!(restored.characters(1).unwrap()[0].name, "WalHero");
+
+        // Re-opening at current schema version creates no extra backup.
+        let _reopened = Store::open_existing(&db.file).unwrap();
+        assert_eq!(fs::read_dir(db.dir.join("backups")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pre_migration_backup_never_overwrites_existing_backup() {
+        let db = TempDb::new();
+        seed_v1_save(&db.file, false);
+        let backup_dir = db.dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let sentinel = backup_dir.join("save.db.v1.bak");
+        fs::write(&sentinel, b"keep-existing-backup").unwrap();
+
+        let _migrated = Store::open_existing(&db.file).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep-existing-backup");
+
+        let next_backup = backup_dir.join("save.db.v1-1.bak");
+        assert!(next_backup.is_file());
+        let check = Connection::open(&next_backup).unwrap();
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn failed_pre_migration_backup_aborts_migration_fail_closed() {
+        let db = TempDb::new();
+        seed_v1_save(&db.file, false);
+        // Block backup directory creation by placing a regular file at `<dir>/backups`.
+        fs::write(db.dir.join("backups"), b"not-a-directory").unwrap();
+
+        assert!(Store::open_existing(&db.file).is_err());
+
+        // Original v1 save must remain untouched at user_version = 1.
+        let check = Connection::open(&db.file).unwrap();
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let name: String = check
+            .query_row("SELECT name FROM character WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "WalHero");
+    }
+
+    #[test]
+    fn unknown_and_corrupt_saves_skip_pre_migration_backup() {
+        let corrupt = TempDb::new();
+        fs::write(&corrupt.file, b"not sqlite").unwrap();
+        assert!(Store::open(&corrupt.file).is_err());
+        assert!(!corrupt.dir.join("backups").exists());
+
+        let unknown = TempDb::new();
+        let connection = Connection::open(&unknown.file).unwrap();
+        connection
+            .execute_batch("CREATE TABLE keep (id INTEGER); PRAGMA user_version = 99;")
+            .unwrap();
+        drop(connection);
+        assert!(Store::open(&unknown.file).is_err());
+        assert!(!unknown.dir.join("backups").exists());
     }
 }

@@ -9,6 +9,7 @@ mod progression;
 mod protocol;
 mod quest;
 mod quest_rewards;
+mod sim;
 mod starter_catalog;
 mod stats;
 mod store;
@@ -24,7 +25,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::Store;
 
 fn main() -> std::process::ExitCode {
@@ -706,22 +707,61 @@ fn run() -> io::Result<()> {
 }
 
 fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     store: Rc<RefCell<Store>>,
     role: ServerRole,
     maps: Option<Rc<terrain::Maps>>,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(120)))?;
+    serve_with_idle_timeout(stream, store, role, maps, Duration::from_secs(120)).map(|_| ())
+}
+
+fn serve_with_idle_timeout(
+    mut stream: TcpStream,
+    store: Rc<RefCell<Store>>,
+    role: ServerRole,
+    maps: Option<Rc<terrain::Maps>>,
+    idle_timeout: Duration,
+) -> io::Result<u64> {
+    let read_timeout = if role == ServerRole::Map {
+        sim::TICK_INTERVAL.min(idle_timeout)
+    } else {
+        idle_timeout
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(idle_timeout))?;
     let mut connection = Connection::with_role(store, role, maps);
+    let mut simulation = (role == ServerRole::Map).then(sim::Simulation::new);
+    let mut last_activity = Instant::now();
+    let mut last_tick = Instant::now();
     let mut input = [0u8; 4096];
     let mut buffered = Vec::new();
 
     loop {
-        let count = stream.read(&mut input)?;
+        let count = match stream.read(&mut input) {
+            Ok(count) => count,
+            Err(error)
+                if role == ServerRole::Map
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if last_activity.elapsed() >= idle_timeout {
+                    return Err(error);
+                }
+                if let Some(sim) = simulation.as_mut() {
+                    let now = Instant::now();
+                    let _ = sim.step(now.saturating_duration_since(last_tick));
+                    last_tick = now;
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if count == 0 {
-            return Ok(());
+            return Ok(simulation.as_ref().map_or(0, sim::Simulation::tick_count));
         }
+        last_activity = Instant::now();
         buffered.extend_from_slice(&input[..count]);
 
         loop {
@@ -733,11 +773,16 @@ fn serve(
                         stream.write_all(&reply)?;
                     }
                     if connection.should_close() {
-                        return Ok(());
+                        return Ok(simulation.as_ref().map_or(0, sim::Simulation::tick_count));
                     }
                 }
                 Some(_) | None => break,
             }
+        }
+        if let Some(sim) = simulation.as_mut() {
+            let now = Instant::now();
+            let _ = sim.step(now.saturating_duration_since(last_tick));
+            last_tick = now;
         }
         if buffered.len() > MAX_PACKET_SIZE + 8 {
             protocol_failure(ProtocolStage::FrameHeader, None);
@@ -816,6 +861,228 @@ mod tests {
         assert_eq!(opcodes, [0xffff, 0x001e, 0x0002, 0x000b]);
         drop(client);
         server.join().unwrap();
+    }
+
+    fn map_handshake(client: &mut TcpStream) -> [u8; 16] {
+        client.write_all(&crate::protocol::INIT_PACKET).unwrap();
+        let server_key = read_exact_vec(client, 529);
+        let prime = BigUint::from_str_radix(PRIME_DECIMAL, 10).unwrap();
+        let client_private = BigUint::from(7u8);
+        let client_public = BigUint::from(3u8).modpow(&client_private, &prime);
+        let mut client_key = Vec::with_capacity(260);
+        client_key.extend_from_slice(&256u32.to_be_bytes());
+        client_key.extend_from_slice(format!("{client_public:0>256x}").as_bytes());
+        client.write_all(&client_key).unwrap();
+        let public_hex = std::str::from_utf8(&server_key[273..529]).unwrap();
+        let server_public = BigUint::from_str_radix(public_hex, 16).unwrap();
+        aes_key_from_shared(&server_public.modpow(&client_private, &prime)).unwrap()
+    }
+
+    fn read_packet(client: &mut TcpStream, key: &[u8; 16]) -> (u16, Vec<u8>) {
+        let mut header = [0u8; 8];
+        client.read_exact(&mut header).unwrap();
+        let body_len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let mut frame = header.to_vec();
+        frame.extend(read_exact_vec(client, body_len));
+        let (packet, _) = decrypt_frame(&frame, key).unwrap();
+        let opcode = u16::from_be_bytes([packet[2], packet[3]]);
+        (opcode, packet)
+    }
+
+    fn map_auth(client: &mut TcpStream, key: &[u8; 16]) {
+        let init_req = encrypt_frame(&make_packet(0x000a, &[0x12, 0x34]), key).unwrap();
+        client.write_all(&init_req).unwrap();
+        let mut salt_packet = Vec::new();
+        for expected in [0xffffu16, 0x000b, 0x000f] {
+            let (op, packet) = read_packet(client, key);
+            assert_eq!(op, expected);
+            if expected == 0x000f {
+                salt_packet = packet;
+            }
+        }
+        let front = u32::from_be_bytes(salt_packet[4..8].try_into().unwrap());
+        let back = u32::from_be_bytes(salt_packet[8..12].try_into().unwrap());
+        let hash = {
+            use sha1::{Digest, Sha1};
+            let digest = Sha1::digest(
+                format!("{front}96e79218965eb72c92a549dd5a330112{back}").as_bytes(),
+            );
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let mut login_payload = Vec::new();
+        login_payload.push(5);
+        login_payload.extend_from_slice(b"test\0");
+        login_payload.push(hash.len() as u8 + 1);
+        login_payload.extend_from_slice(hash.as_bytes());
+        login_payload.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // NUL + empty MAC and SSO
+        let auth_req = encrypt_frame(&make_packet(0x0010, &login_payload), key).unwrap();
+        client.write_all(&auth_req).unwrap();
+        let (auth_op, _) = read_packet(client, key);
+        assert_eq!(auth_op, 0x0011);
+    }
+
+    #[test]
+    fn map_tick_loop_advances_during_idle_and_continuous_traffic() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let store = Rc::new(RefCell::new(Store::in_memory().unwrap()));
+            store
+                .borrow_mut()
+                .create_character(
+                    1,
+                    store::NewCharacter {
+                        slot: 0,
+                        name: "TickTest".into(),
+                        race: 0,
+                        sex: 0,
+                        hair: 0,
+                        hair_color: 0,
+                        face: 0,
+                    },
+                )
+                .unwrap();
+            serve_with_idle_timeout(stream, store, ServerRole::Map, None, Duration::from_secs(120))
+                .unwrap()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let key = map_handshake(&mut client);
+        map_auth(&mut client, &key);
+
+        // Stay idle longer than multiple 100 ms simulation ticks.
+        thread::sleep(sim::TICK_INTERVAL * 3 + Duration::from_millis(40));
+
+        // Send continuous traffic faster than TICK_INTERVAL (including fragmented writes).
+        for i in 0u8..15 {
+            let frame = encrypt_frame(&make_packet(0x000a, &[0xde, i]), &key).unwrap();
+            client.write_all(&frame[..5]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            client.write_all(&frame[5..]).unwrap();
+            let ops = [
+                read_packet(&mut client, &key).0,
+                read_packet(&mut client, &key).0,
+                read_packet(&mut client, &key).0,
+            ];
+            assert_eq!(ops, [0xffff, 0x000b, 0x000f]);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        drop(client);
+        let ticks = server.join().unwrap();
+        assert!(ticks >= 5, "expected ticks to advance during idle and traffic, got {ticks}");
+    }
+
+    #[test]
+    fn map_tick_loop_enforces_idle_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let store = Rc::new(RefCell::new(Store::in_memory().unwrap()));
+            serve_with_idle_timeout(
+                stream,
+                store,
+                ServerRole::Map,
+                None,
+                Duration::from_millis(260),
+            )
+        });
+        let _client = TcpStream::connect(address).unwrap();
+        let error = server.join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected timeout error kind: {:?}",
+            error.kind()
+        );
+    }
+
+    #[test]
+    fn map_tick_loop_saves_position_on_disconnect() {
+        let dir = std::env::temp_dir().join(format!("eco-main-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("world.sqlite");
+        {
+            let mut store = Store::open(&db_path).unwrap();
+            store
+                .create_character(
+                    1,
+                    store::NewCharacter {
+                        slot: 0,
+                        name: "DropSave".into(),
+                        race: 0,
+                        sex: 0,
+                        hair: 0,
+                        hair_color: 0,
+                        face: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let server_db = db_path.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let store = Rc::new(RefCell::new(Store::open_existing(&server_db).unwrap()));
+            let maps = Rc::new(terrain::Maps::load(&[Path::new("data/20013003.map")]).unwrap());
+            serve_with_idle_timeout(
+                stream,
+                store,
+                ServerRole::Map,
+                Some(maps),
+                Duration::from_secs(120),
+            )
+            .unwrap()
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let key = map_handshake(&mut client);
+        map_auth(&mut client, &key);
+
+        let enter = encrypt_frame(&make_packet(0x01fd, &[0; 6]), &key).unwrap();
+        client.write_all(&enter).unwrap();
+        for _ in 0..15 {
+            let _ = read_packet(&mut client, &key);
+        }
+        let loaded = encrypt_frame(&make_packet(0x11fe, &[]), &key).unwrap();
+        client.write_all(&loaded).unwrap();
+        assert_eq!(read_packet(&mut client, &key).0, 0x1239);
+
+        let move_req = encrypt_frame(&make_packet(0x11f8, &[0xff, 0xce, 0, 150, 0, 90, 0, 7]), &key)
+            .unwrap();
+        client.write_all(&move_req).unwrap();
+        assert_eq!(read_packet(&mut client, &key).0, 0x11f9);
+
+        // Wait past one idle tick, then drop TCP without sending 0x001f logout.
+        thread::sleep(sim::TICK_INTERVAL + Duration::from_millis(25));
+        drop(client);
+        let ticks = server.join().unwrap();
+        assert!(ticks >= 1);
+
+        let reopened = Store::open_existing(&db_path).unwrap();
+        let ch = reopened.characters(1).unwrap().remove(0);
+        assert_eq!((ch.map_id, ch.x, ch.y, ch.direction), (20_013_003, 63, 62, 2));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn read_exact_vec(reader: &mut impl Read, size: usize) -> Vec<u8> {
