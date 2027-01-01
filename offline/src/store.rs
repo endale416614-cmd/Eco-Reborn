@@ -73,6 +73,48 @@ pub struct Character {
     pub direction: u8,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedProgress {
+    pub base_level: u8,
+    pub job_level: u8,
+    pub base_exp: u32,
+    pub job_exp: u32,
+    pub stats_points: u16,
+    pub skill_points: u16,
+    pub base_stats: Option<[u16; 6]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistedVitals {
+    pub hp: u32,
+    pub max_hp: u32,
+    pub mp: u32,
+    pub max_mp: u32,
+    pub sp: u32,
+    pub max_sp: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedItem {
+    pub instance_slot: u32,
+    pub container: u8,
+    pub item_id: u32,
+    pub count: u16,
+    pub durability: u32,
+    pub identified: bool,
+}
+
+/// Consistent read-only view of an owned character and any persisted v4–v10 rows.
+/// Missing optional rows stay `None`/empty; malformed rows fail with `InvalidData`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharacterSnapshot {
+    pub character: Character,
+    pub progress: Option<PersistedProgress>,
+    pub vitals: Option<PersistedVitals>,
+    pub gold: Option<u32>,
+    pub items: Vec<PersistedItem>,
+}
+
 #[derive(Debug)]
 pub enum CreateError {
     InvalidSlot,
@@ -132,30 +174,47 @@ impl Store {
             Err(error) => return Err(error),
         };
         let connection = Connection::open(path).map_err(sql_error)?;
-        Self::initialize_or_validate(connection, is_new)
+        Self::initialize_or_validate(connection, is_new, Some(path))
     }
 
     /// Opens an existing save without creating the file or its parent directory.
     pub fn open_existing(path: &Path) -> io::Result<Self> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(sql_error)?;
-        Self::initialize_or_validate(connection, false)
+        Self::initialize_or_validate(connection, false, Some(path))
     }
 
     /// Creates an isolated in-memory store using the same schema and demo account.
     #[cfg(test)]
     pub fn in_memory() -> io::Result<Self> {
         let connection = Connection::open_in_memory().map_err(sql_error)?;
-        Self::initialize_or_validate(connection, true)
+        Self::initialize_or_validate(connection, true, None)
     }
 
-    fn initialize_or_validate(mut connection: Connection, is_new: bool) -> io::Result<Self> {
+    fn initialize_or_validate(
+        mut connection: Connection,
+        is_new: bool,
+        file_path: Option<&Path>,
+    ) -> io::Result<Self> {
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(sql_error)?;
         connection
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(sql_error)?;
+
+        // Back up an existing on-disk save using a consistent SQLite snapshot
+        // (including committed WAL frames) before running any forward migration.
+        if !is_new {
+            if let Some(path) = file_path {
+                let current_version: i64 = connection
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(sql_error)?;
+                if (1..SCHEMA_VERSION).contains(&current_version) {
+                    backup_before_migration(&connection, path, current_version)?;
+                }
+            }
+        }
 
         // Serialize schema checks and creation against any other opener.
         let transaction = connection
@@ -511,6 +570,238 @@ impl Store {
     }
 
     /// Persists map tile coordinates and octant direction for an owned character.
+    /// Reads a consistent, read-only snapshot for an owned character without
+    /// initializing or mutating any rows. Returns `NotFound` when the character
+    /// does not exist or belongs to another account, and `InvalidData` when any
+    /// present optional row violates value/type invariants.
+    pub fn character_snapshot(
+        &self,
+        account_id: u32,
+        character_id: u32,
+    ) -> io::Result<CharacterSnapshot> {
+        // Never commit: drop rolls back cleanly, guaranteeing zero writes.
+        let transaction = self.connection.unchecked_transaction().map_err(sql_error)?;
+        let character = transaction
+            .query_row(
+                "SELECT id, account_id, slot, name, race, sex, hair, hair_color, face, map_id, x, y, direction
+                 FROM character WHERE id = ?1 AND account_id = ?2",
+                (character_id, account_id),
+                |row| {
+                    Ok(Character {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        slot: row.get(2)?,
+                        name: row.get(3)?,
+                        race: row.get(4)?,
+                        sex: row.get(5)?,
+                        hair: row.get(6)?,
+                        hair_color: row.get(7)?,
+                        face: row.get(8)?,
+                        map_id: row.get(9)?,
+                        x: row.get(10)?,
+                        y: row.get(11)?,
+                        direction: row.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "character not found"))?;
+
+        let invalid_snapshot = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let to_u8 = |v: i64| u8::try_from(v).map_err(|_| invalid_snapshot("snapshot u8 out of range"));
+        let to_u16 =
+            |v: i64| u16::try_from(v).map_err(|_| invalid_snapshot("snapshot u16 out of range"));
+        let to_u32 =
+            |v: i64| u32::try_from(v).map_err(|_| invalid_snapshot("snapshot u32 out of range"));
+
+        let progress_row: Option<(
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            [Option<i64>; 6],
+        )> = transaction
+            .query_row(
+                "SELECT base_level, job_level, base_exp, job_exp, stats_points, skill_points,
+                        base_str, base_dex, base_int, base_vit, base_agi, base_mag
+                 FROM character_novice_progress WHERE character_id = ?1",
+                [character_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        [
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
+                            row.get(11)?,
+                        ],
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let progress = match progress_row {
+            None => None,
+            Some((bl, jl, be, je, sp_pts, sk_pts, raw_stats)) => {
+                let present = raw_stats.iter().filter(|v| v.is_some()).count();
+                let base_stats = match present {
+                    0 => None,
+                    6 => Some([
+                        to_u16(raw_stats[0].unwrap())?,
+                        to_u16(raw_stats[1].unwrap())?,
+                        to_u16(raw_stats[2].unwrap())?,
+                        to_u16(raw_stats[3].unwrap())?,
+                        to_u16(raw_stats[4].unwrap())?,
+                        to_u16(raw_stats[5].unwrap())?,
+                    ]),
+                    _ => return Err(invalid_snapshot("partial novice base stats")),
+                };
+                Some(PersistedProgress {
+                    base_level: to_u8(bl)?,
+                    job_level: to_u8(jl)?,
+                    base_exp: to_u32(be)?,
+                    job_exp: to_u32(je)?,
+                    stats_points: to_u16(sp_pts)?,
+                    skill_points: to_u16(sk_pts)?,
+                    base_stats,
+                })
+            }
+        };
+
+        let vitals_row: Option<(i64, i64, i64, i64, i64, i64)> = transaction
+            .query_row(
+                "SELECT hp, max_hp, mp, max_mp, sp, max_sp
+                 FROM character_novice_status WHERE character_id = ?1",
+                [character_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let vitals = match vitals_row {
+            None => None,
+            Some((hp, max_hp, mp, max_mp, sp, max_sp)) => {
+                let hp = to_u32(hp)?;
+                let max_hp = to_u32(max_hp)?;
+                let mp = to_u32(mp)?;
+                let max_mp = to_u32(max_mp)?;
+                let sp = to_u32(sp)?;
+                let max_sp = to_u32(max_sp)?;
+                if hp > max_hp || mp > max_mp || sp > max_sp {
+                    return Err(invalid_snapshot("current vitals exceed maximum"));
+                }
+                Some(PersistedVitals {
+                    hp,
+                    max_hp,
+                    mp,
+                    max_mp,
+                    sp,
+                    max_sp,
+                })
+            }
+        };
+
+        let gold_row: Option<i64> = transaction
+            .query_row(
+                "SELECT gold FROM character_gold WHERE character_id = ?1",
+                [character_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let gold = match gold_row {
+            None => None,
+            Some(value) => {
+                let value = to_u32(value)?;
+                if value > 99_999_999 {
+                    return Err(invalid_snapshot("persisted gold exceeds bound"));
+                }
+                Some(value)
+            }
+        };
+
+        let mut items = Vec::new();
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT instance_slot, container, item_id, count, durability, identified
+             FROM character_starter_item WHERE character_id = ?1 ORDER BY instance_slot",
+            "SELECT instance_slot, container, item_id, count, durability, identified
+             FROM character_reward_item WHERE character_id = ?1 ORDER BY instance_slot",
+        ] {
+            let mut stmt = transaction.prepare(sql).map_err(sql_error)?;
+            let rows = stmt
+                .query_map([character_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(sql_error)?;
+            for row in rows {
+                let (slot, container, item_id, count, durability, identified) =
+                    row.map_err(sql_error)?;
+                let instance_slot = to_u32(slot)?;
+                let container = to_u8(container)?;
+                if !matches!(container, 2 | 11 | 12 | 16) {
+                    return Err(invalid_snapshot("invalid item container"));
+                }
+                let item_id = to_u32(item_id)?;
+                let count = to_u16(count)?;
+                if count == 0 {
+                    return Err(invalid_snapshot("item count must be positive"));
+                }
+                let durability = to_u32(durability)?;
+                let identified = match identified {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid_snapshot("invalid item identified flag")),
+                };
+                if !seen_slots.insert(instance_slot) {
+                    return Err(invalid_snapshot("duplicate item instance slot"));
+                }
+                items.push(PersistedItem {
+                    instance_slot,
+                    container,
+                    item_id,
+                    count,
+                    durability,
+                    identified,
+                });
+            }
+        }
+        items.sort_by_key(|item| item.instance_slot);
+
+        Ok(CharacterSnapshot {
+            character,
+            progress,
+            vitals,
+            gold,
+            items,
+        })
+    }
+
     pub fn update_position(
         &mut self,
         account_id: u32,
@@ -2171,6 +2462,58 @@ fn validate_character(input: &NewCharacter) -> Result<(), CreateError> {
 
 fn create_storage(error: rusqlite::Error) -> CreateError {
     CreateError::Storage(sql_error(error))
+}
+
+/// Creates a self-contained, consistent SQLite snapshot backup (including any
+/// committed WAL frames) in `<parent>/backups/<name>.v<version>.bak` before
+/// migrating an existing on-disk database. Never overwrites existing backups
+/// and fails closed before any migration executes if the backup cannot be made.
+fn backup_before_migration(connection: &Connection, path: &Path, version: i64) -> io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid save filename"))?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup_dir = parent.join("backups");
+    fs::create_dir_all(&backup_dir)?;
+
+    const MAX_SUFFIX_ATTEMPTS: u32 = 64;
+    for suffix in 0..MAX_SUFFIX_ATTEMPTS {
+        let name = if suffix == 0 {
+            format!("{file_name}.v{version}.bak")
+        } else {
+            format!("{file_name}.v{version}-{suffix}.bak")
+        };
+        let target = backup_dir.join(name);
+        if target.exists() {
+            continue;
+        }
+        let target_str = target
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 backup path"))?;
+        match connection.execute("VACUUM INTO ?1", [target_str]) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                // Retry only if a concurrent opener claimed this filename first.
+                let message = error.to_string().to_ascii_lowercase();
+                if message.contains("output file already exists") || target.exists() {
+                    if !message.contains("output file already exists") {
+                        return Err(sql_error(error));
+                    }
+                    continue;
+                }
+                let _ = fs::remove_file(&target);
+                return Err(sql_error(error));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "backup filename limit reached",
+    ))
 }
 
 fn sql_error(error: rusqlite::Error) -> io::Error {
@@ -5170,5 +5513,295 @@ mod tests {
             Err(CreateError::InvalidAppearance)
         ));
         store.create_character(1, character(0, "😀😀")).unwrap(); // four UTF-16 units
+    }
+
+    fn seed_v1_save(path: &Path, wal_mode: bool) {
+        let connection = Connection::open(path).unwrap();
+        if wal_mode {
+            let mode: String = connection
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+        connection
+            .execute_batch(
+                "CREATE TABLE account (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_token TEXT NOT NULL);
+                 INSERT INTO account VALUES (1, 'test', '96e79218965eb72c92a549dd5a330112');
+                 CREATE TABLE character (
+                     id INTEGER PRIMARY KEY,
+                     account_id INTEGER NOT NULL REFERENCES account(id),
+                     slot INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     race INTEGER NOT NULL,
+                     sex INTEGER NOT NULL,
+                     hair INTEGER NOT NULL,
+                     hair_color INTEGER NOT NULL,
+                     face INTEGER NOT NULL,
+                     map_id INTEGER NOT NULL,
+                     UNIQUE(account_id, slot),
+                     UNIQUE(name)
+                 );
+                 INSERT INTO character VALUES (1, 1, 0, 'WalHero', 0, 0, 1, 2, 3, 20013003);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        if wal_mode {
+            // Keep committed WAL frames active without checkpointing into the main DB.
+            let wal_exists = path.with_extension("db-wal").exists()
+                || Path::new(&format!("{}-wal", path.display())).exists();
+            assert!(wal_exists, "expected active WAL sidecar before backup");
+        }
+    }
+
+    #[test]
+    fn migrating_wal_save_creates_consistent_restorable_backup() {
+        let db = TempDb::new();
+        let wal_holder = Connection::open(&db.file).unwrap();
+        seed_v1_save(&db.file, true);
+
+        // Migrate while WAL connection remains open (simulates live concurrent WAL reader/holder).
+        let migrated = Store::open_existing(&db.file).unwrap();
+        assert_eq!(migrated.characters(1).unwrap()[0].name, "WalHero");
+        drop(migrated);
+        drop(wal_holder);
+
+        let backup = db.dir.join("backups").join("save.db.v1.bak");
+        assert!(backup.is_file(), "expected pre-migration snapshot backup");
+
+        // Restore snapshot into a clean directory with NO -wal/-shm sidecars.
+        let restore_dir = TempDb::new();
+        let restored_path = restore_dir.dir.join("restored.db");
+        fs::copy(&backup, &restored_path).unwrap();
+
+        let check = Connection::open(&restored_path).unwrap();
+        let integrity: String = check
+            .query_row("PRAGMA quick_check;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let name: String = check
+            .query_row("SELECT name FROM character WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "WalHero");
+        drop(check);
+
+        // Restored v1 snapshot migrates cleanly on its own.
+        let restored = Store::open_existing(&restored_path).unwrap();
+        assert_eq!(restored.characters(1).unwrap()[0].name, "WalHero");
+
+        // Re-opening at current schema version creates no extra backup.
+        let _reopened = Store::open_existing(&db.file).unwrap();
+        assert_eq!(fs::read_dir(db.dir.join("backups")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pre_migration_backup_never_overwrites_existing_backup() {
+        let db = TempDb::new();
+        seed_v1_save(&db.file, false);
+        let backup_dir = db.dir.join("backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let sentinel = backup_dir.join("save.db.v1.bak");
+        fs::write(&sentinel, b"keep-existing-backup").unwrap();
+
+        let _migrated = Store::open_existing(&db.file).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep-existing-backup");
+
+        let next_backup = backup_dir.join("save.db.v1-1.bak");
+        assert!(next_backup.is_file());
+        let check = Connection::open(&next_backup).unwrap();
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn failed_pre_migration_backup_aborts_migration_fail_closed() {
+        let db = TempDb::new();
+        seed_v1_save(&db.file, false);
+        // Block backup directory creation by placing a regular file at `<dir>/backups`.
+        fs::write(db.dir.join("backups"), b"not-a-directory").unwrap();
+
+        assert!(Store::open_existing(&db.file).is_err());
+
+        // Original v1 save must remain untouched at user_version = 1.
+        let check = Connection::open(&db.file).unwrap();
+        let version: i64 = check
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let name: String = check
+            .query_row("SELECT name FROM character WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "WalHero");
+    }
+
+    #[test]
+    fn unknown_and_corrupt_saves_skip_pre_migration_backup() {
+        let corrupt = TempDb::new();
+        fs::write(&corrupt.file, b"not sqlite").unwrap();
+        assert!(Store::open(&corrupt.file).is_err());
+        assert!(!corrupt.dir.join("backups").exists());
+
+        let unknown = TempDb::new();
+        let connection = Connection::open(&unknown.file).unwrap();
+        connection
+            .execute_batch("CREATE TABLE keep (id INTEGER); PRAGMA user_version = 99;")
+            .unwrap();
+        drop(connection);
+        assert!(Store::open(&unknown.file).is_err());
+        assert!(!unknown.dir.join("backups").exists());
+    }
+
+    #[test]
+    fn character_snapshot_verifies_ownership_and_handles_missing_optional_rows() {
+        let db = TempDb::new();
+        let ch = {
+            let mut store = Store::open(&db.file).unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO account(id, username, password_token) VALUES (2, 'other', 'tok')",
+                    [],
+                )
+                .unwrap();
+            store.create_character(1, character(0, "Legacy")).unwrap()
+        };
+        let before = fs::read(&db.file).unwrap();
+        let store = Store::open_existing(&db.file).unwrap();
+
+        // Wrong account or nonexistent character is rejected with NotFound.
+        assert_eq!(
+            store.character_snapshot(2, ch.id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            store.character_snapshot(1, ch.id + 99).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Missing optional v4-v10 rows yield None / empty Vec (never auto-initialized).
+        let snap = store.character_snapshot(1, ch.id).unwrap();
+        assert_eq!(snap.character.id, ch.id);
+        assert_eq!(snap.progress, None);
+        assert_eq!(snap.vitals, None);
+        assert_eq!(snap.gold, None);
+        assert!(snap.items.is_empty());
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+    }
+
+    #[test]
+    fn character_snapshot_reads_populated_progress_vitals_gold_and_items() {
+        let db = TempDb::new();
+        let ch = {
+            let mut store = Store::open(&db.file).unwrap();
+            let ch = store.create_character(1, character(0, "Hero")).unwrap();
+            store.initialize_novice_progress(1, ch.id).unwrap();
+            store
+                .initialize_novice_base_stats(1, ch.id, NOVICE_BASE_STATS)
+                .unwrap();
+            store
+                .initialize_starter_inventory(1, ch.id, STARTER_ITEMS)
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO character_novice_status
+                     VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20013003, 0, 86, 86, 40, 40, 34, 34)",
+                    [ch.id],
+                )
+                .unwrap();
+            store.initialize_gold(1, ch.id, 12_345).unwrap();
+            ch
+        };
+        let before = fs::read(&db.file).unwrap();
+        let store = Store::open_existing(&db.file).unwrap();
+        let snap = store.character_snapshot(1, ch.id).unwrap();
+        assert_eq!(
+            snap.progress,
+            Some(PersistedProgress {
+                base_level: 1,
+                job_level: 1,
+                base_exp: 0,
+                job_exp: 0,
+                stats_points: 2,
+                skill_points: 3,
+                base_stats: Some([8, 3, 3, 10, 4, 3]),
+            })
+        );
+        assert_eq!(
+            snap.vitals,
+            Some(PersistedVitals {
+                hp: 86,
+                max_hp: 86,
+                mp: 40,
+                max_mp: 40,
+                sp: 34,
+                max_sp: 34,
+            })
+        );
+        assert_eq!(snap.gold, Some(12_345));
+        assert_eq!(snap.items.len(), 5);
+        assert_eq!(snap.items[0].instance_slot, 1);
+        assert_eq!(snap.items[0].item_id, STARTER_ITEMS[ch.race as usize][ch.sex as usize][0]);
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+    }
+
+    #[test]
+    fn character_snapshot_distinguishes_invalid_data_from_missing_data() {
+        let db = TempDb::new();
+        let (store, ch) = {
+            let mut store = Store::open(&db.file).unwrap();
+            let ch = store.create_character(1, character(0, "BadRow")).unwrap();
+            store.initialize_novice_progress(1, ch.id).unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE character_novice_progress SET base_str = 8 WHERE character_id = ?1",
+                    [ch.id],
+                )
+                .unwrap();
+            (store, ch)
+        };
+        let before = fs::read(&db.file).unwrap();
+        // Partial NULL base stats must fail with InvalidData, not return None.
+        assert_eq!(
+            store.character_snapshot(1, ch.id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(store);
+        assert_eq!(fs::read(&db.file).unwrap(), before);
+
+        // Inject hp > max_hp in character_novice_status.
+        let db2 = TempDb::new();
+        let (store2, ch2) = {
+            let mut store = Store::open(&db2.file).unwrap();
+            let ch2 = store.create_character(1, character(0, "BadHP")).unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO character_novice_status
+                     VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20013003, 0, 120, 100, 10, 10, 10, 10)",
+                    [ch2.id],
+                )
+                .unwrap();
+            (store, ch2)
+        };
+        let before2 = fs::read(&db2.file).unwrap();
+        assert_eq!(
+            store2.character_snapshot(1, ch2.id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(store2);
+        assert_eq!(fs::read(&db2.file).unwrap(), before2);
     }
 }

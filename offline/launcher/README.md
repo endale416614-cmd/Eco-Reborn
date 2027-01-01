@@ -15,7 +15,7 @@ powershell.exe -NoProfile -File offline/launcher/build.ps1 -Check
 powershell.exe -NoProfile -File offline/tests/Test-DesktopLauncher.ps1
 ```
 
-The build uses the .NET Framework C# compiler that comes with Windows and takes its icon from `eco_jp/eco.exe`. It
+The build uses the .NET Framework C# compiler that comes with Windows. It embeds `offline/launcher/app.ico` when present and intentionally does not extract icons from `eco_jp/eco.exe` during a source build. It
 also builds `offline/target/eco-window.exe`, which handles borderless display mode.
 
 `offline/launcher-settings.txt` picks the display mode: `display = borderless` (default) or `display = windowed`.

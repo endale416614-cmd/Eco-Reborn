@@ -54,6 +54,8 @@ pub struct Connection {
     position_dirty: bool,
     position_saved_at: Option<Instant>,
     cheats: crate::commands::Cheats,
+    simulation: crate::sim::Simulation,
+    snapshot: Option<crate::store::CharacterSnapshot>,
 }
 
 enum Phase {
@@ -66,6 +68,7 @@ impl Drop for Connection {
     // Disconnects, including a crashed or closed client, still keep the last position.
     fn drop(&mut self) {
         let _ = self.save_position();
+        self.clear_session();
     }
 }
 
@@ -90,7 +93,40 @@ impl Connection {
             position_dirty: false,
             position_saved_at: None,
             cheats: crate::commands::Cheats::default(),
+            simulation: crate::sim::Simulation::new(),
+            snapshot: None,
         }
+    }
+
+    pub fn step_simulation(&mut self, dt: std::time::Duration) -> u64 {
+        self.simulation.step(dt)
+    }
+
+    pub fn simulation_ticks(&self) -> u64 {
+        self.simulation.tick_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulation(&self) -> &crate::sim::Simulation {
+        &self.simulation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulation_mut(&mut self) -> &mut crate::sim::Simulation {
+        &mut self.simulation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Option<&crate::store::CharacterSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    fn clear_session(&mut self) {
+        self.character = None;
+        self.snapshot = None;
+        self.map_loaded = false;
+        self.position_dirty = false;
+        self.simulation.reset_session();
     }
 
     #[cfg(test)]
@@ -311,9 +347,8 @@ impl Connection {
     fn login(&mut self, payload: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.save_position()?;
         self.account_id = None;
-        self.character = None;
         self.selected_character_id = None;
-        self.map_loaded = false;
+        self.clear_session();
         let (username, cursor) = read_tstr(payload, 0)?;
         let (password, cursor) = read_tstr(payload, cursor)?;
         let mac_len = *payload
@@ -404,9 +439,8 @@ impl Connection {
     fn map_connection_init(&mut self, payload: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.save_position()?;
         self.account_id = None;
-        self.character = None;
         self.selected_character_id = None;
-        self.map_loaded = false;
+        self.clear_session();
         let mut salts = [0u8; 8];
         OsRng.fill_bytes(&mut salts);
         salts[0] = 0;
@@ -533,7 +567,29 @@ impl Connection {
                 character.direction,
             )?;
         }
+        let snapshot = self
+            .store
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .character_snapshot(account_id, character.id)?;
+        let vitals = snapshot.vitals.map(|v| crate::sim::Vitals {
+            hp: v.hp,
+            max_hp: v.max_hp,
+            mp: v.mp,
+            max_mp: v.max_mp,
+            sp: v.sp,
+            max_sp: v.max_sp,
+        });
         let replies = self.send_packets(&crate::map::bootstrap(&character)?)?;
+        self.simulation.enter_character(
+            character.map_id,
+            character.x,
+            character.y,
+            character.direction,
+            vitals,
+        );
+        self.snapshot = Some(snapshot);
         self.character = Some(character);
         self.position_dirty = false;
         self.position_saved_at = Some(Instant::now());
@@ -596,6 +652,8 @@ impl Connection {
         character.x = tile_x as u8;
         character.y = tile_y as u8;
         character.direction = (direction / 45) as u8;
+        let (map_id, x, y, dir) = (character.map_id, character.x, character.y, character.direction);
+        self.simulation.sync_player_position(map_id, x, y, dir);
         self.position_dirty = true;
         if self
             .position_saved_at
@@ -700,6 +758,8 @@ impl Connection {
         character.x = x;
         character.y = y;
         let direction = u16::from(character.direction) * 45;
+        let (map_id, ch_x, ch_y, ch_dir) = (character.map_id, character.x, character.y, character.direction);
+        self.simulation.sync_player_position(map_id, ch_x, ch_y, ch_dir);
         self.position_dirty = true;
         self.save_position()?;
         Ok(vec![
@@ -1355,6 +1415,8 @@ mod tests {
             position_dirty: false,
             position_saved_at: None,
             cheats: crate::commands::Cheats::default(),
+            simulation: crate::sim::Simulation::new(),
+            snapshot: None,
         };
         assert_eq!(connection.next_input_size(&frame[..3]).unwrap(), None);
         assert_eq!(
@@ -1387,6 +1449,8 @@ mod tests {
             position_dirty: false,
             position_saved_at: None,
             cheats: crate::commands::Cheats::default(),
+            simulation: crate::sim::Simulation::new(),
+            snapshot: None,
         };
         let mut bad_header = [0u8; 8];
         bad_header[..4].copy_from_slice(&32u32.to_be_bytes());
@@ -1694,6 +1758,8 @@ mod tests {
             position_dirty: false,
             position_saved_at: None,
             cheats: crate::commands::Cheats::default(),
+            simulation: crate::sim::Simulation::new(),
+            snapshot: None,
         };
         let hash = salted_password_hash(12_345, "96e79218965eb72c92a549dd5a330112", 67_890);
         let response = relogin
@@ -2076,5 +2142,141 @@ mod tests {
             actual.len(),
             expected.len()
         );
+    }
+
+    #[test]
+    fn session_actor_party_and_snapshot_reset_across_reentry_switch_and_logout() {
+        let (mut connection, store, key) = ready_connection();
+        connection.role = ServerRole::Map;
+        connection.maps = Some(test_maps());
+        let first = map_test_character(&store);
+        let second = store
+            .borrow_mut()
+            .create_character(
+                1,
+                NewCharacter {
+                    slot: 1,
+                    name: "AltHero".into(),
+                    race: 1,
+                    sex: 1,
+                    hair: 1,
+                    hair_color: 1,
+                    face: 1,
+                },
+            )
+            .unwrap();
+        store
+            .borrow_mut()
+            .place_character(1, second.id, 10_023_000, 130, 139, 4)
+            .unwrap();
+        store
+            .borrow_mut()
+            .initialize_gold(1, first.id, 4_200)
+            .unwrap();
+
+        let init = exchange(&mut connection, &key, 0x000a, &[0x12, 0x34]).unwrap();
+        let front = u32::from_be_bytes(init[2][4..8].try_into().unwrap());
+        let back = u32::from_be_bytes(init[2][8..12].try_into().unwrap());
+        let hash = salted_password_hash(front, "96e79218965eb72c92a549dd5a330112", back);
+        exchange(&mut connection, &key, 0x0010, &login_payload("test", &hash)).unwrap();
+
+        // Enter slot 0: protagonist actor + solo party + persisted snapshot loaded.
+        exchange(&mut connection, &key, 0x01fd, &[0; 6]).unwrap();
+        let leader = crate::sim::ActorId(crate::map::PLAYER_ACTOR_ID);
+        assert_eq!(connection.simulation().actors.len(), 1);
+        assert_eq!(
+            connection.simulation().party.as_ref().unwrap().active_count(),
+            1
+        );
+        assert_eq!(connection.snapshot().unwrap().gold, Some(4_200));
+
+        // Inject synthetic companion, monster, and threat to confirm cleanup on re-entry.
+        let ally = connection
+            .simulation_mut()
+            .actors
+            .spawn(
+                crate::sim::ActorKind::Companion,
+                crate::sim::Faction::Party,
+                20_013_003,
+                62,
+                58,
+                0,
+                None,
+            )
+            .unwrap();
+        let mob = connection
+            .simulation_mut()
+            .actors
+            .spawn(
+                crate::sim::ActorKind::Monster,
+                crate::sim::Faction::Hostile,
+                20_013_003,
+                61,
+                60,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(connection
+            .simulation_mut()
+            .party
+            .as_mut()
+            .unwrap()
+            .add_companion(ally));
+        connection
+            .simulation_mut()
+            .threats
+            .entry(mob)
+            .or_default()
+            .add_threat(leader, 50);
+
+        // Move and /unstuck keep the active player actor synced.
+        exchange(&mut connection, &key, 0x11fe, &[]).unwrap();
+        exchange(&mut connection, &key, 0x11f8, &[0xff, 0xce, 0, 150, 0, 90, 0, 7]).unwrap();
+        let moved_actor = connection.simulation().actors.get(leader).unwrap();
+        assert_eq!((moved_actor.map_id, moved_actor.x, moved_actor.y), (20_013_003, 63, 62));
+
+        // Re-entering slot 0 wipes stale companion, monster, and threats.
+        exchange(&mut connection, &key, 0x01fd, &[0; 6]).unwrap();
+        assert_eq!(connection.simulation().actors.len(), 1);
+        assert!(connection.simulation().threats.is_empty());
+        assert_eq!(
+            connection.simulation().party.as_ref().unwrap().active_count(),
+            1
+        );
+
+        // Switching to slot 1 loads legacy snapshot (no gold/items) and Up Town position.
+        exchange(&mut connection, &key, 0x01fd, &[0, 0, 0, 0, 1, 0]).unwrap();
+        let alt_actor = connection.simulation().actors.get(leader).unwrap();
+        assert_eq!(
+            (alt_actor.map_id, alt_actor.x, alt_actor.y),
+            (10_023_000, 130, 139)
+        );
+        assert_eq!(connection.snapshot().unwrap().character.id, second.id);
+        assert_eq!(connection.snapshot().unwrap().gold, None);
+        assert!(connection.snapshot().unwrap().items.is_empty());
+
+        // Logout packet preserves live connection behavior until re-auth, map init, or drop.
+        exchange(&mut connection, &key, 0x001f, &[0]).unwrap();
+        assert_eq!(connection.simulation().actors.len(), 1);
+
+        // Map init (0x000a) clears actor, party, and snapshot state completely.
+        exchange(&mut connection, &key, 0x000a, &[0x12, 0x34]).unwrap();
+        assert!(connection.simulation().actors.is_empty());
+        assert!(connection.simulation().party.is_none());
+        assert!(connection.snapshot().is_none());
+
+        // Re-auth, re-entry, then failed login also wipes session state.
+        let init2 = exchange(&mut connection, &key, 0x000a, &[0x56, 0x78]).unwrap();
+        let f2 = u32::from_be_bytes(init2[2][4..8].try_into().unwrap());
+        let b2 = u32::from_be_bytes(init2[2][8..12].try_into().unwrap());
+        let h2 = salted_password_hash(f2, "96e79218965eb72c92a549dd5a330112", b2);
+        exchange(&mut connection, &key, 0x0010, &login_payload("test", &h2)).unwrap();
+        exchange(&mut connection, &key, 0x01fd, &[0, 0, 0, 0, 1, 0]).unwrap();
+        assert_eq!(connection.simulation().actors.len(), 1);
+        exchange(&mut connection, &key, 0x0010, &login_payload("test", "bad")).unwrap();
+        assert!(connection.simulation().actors.is_empty());
+        assert!(connection.simulation().party.is_none());
+        assert!(connection.snapshot().is_none());
     }
 }
