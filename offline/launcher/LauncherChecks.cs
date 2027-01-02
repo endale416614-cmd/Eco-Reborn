@@ -9,6 +9,12 @@ internal static class LauncherChecks
             "\"C:\\ECO Client\\Start-EcoReborn.ps1\"", "paths with spaces stay one argument");
         Assert(LauncherForm.QuoteArgument("C:\\folder\\name\"quoted\"\\") ==
             "\"C:\\folder\\name\\\"quoted\\\"\\\\\"", "quotes and trailing slashes are escaped");
+        string psArgs = LauncherForm.BuildPowerShellArguments(@"C:\ECO Client\offline\Start-EcoReborn.ps1");
+        Assert(psArgs == "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"C:\\ECO Client\\offline\\Start-EcoReborn.ps1\"",
+            "PowerShell startup uses process-only RemoteSigned and quotes the script path");
+        Assert(psArgs.IndexOf("Bypass", StringComparison.OrdinalIgnoreCase) < 0 &&
+            psArgs.IndexOf("Unrestricted", StringComparison.OrdinalIgnoreCase) < 0,
+            "PowerShell startup must not weaken policy with Bypass or Unrestricted");
         Assert(LauncherForm.IsStartedMarker("ECO_LAUNCHER_CLIENT_STARTED"), "exact startup marker recognized");
         Assert(!LauncherForm.IsStartedMarker("eco_launcher_client_started") &&
             !LauncherForm.IsStartedMarker("ECO_LAUNCHER_CLIENT_STARTED extra"), "marker matching is exact");
