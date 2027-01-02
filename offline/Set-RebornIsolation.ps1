@@ -115,9 +115,26 @@ function Test-OfflineProfilesEnabled {
 
 function Test-OfflineRuleEnforced {
     param($Rule)
-    # MSFT_NetFirewallRule ActiveStore: Full=1; zero/missing/partial/disallowed fails closed.
+    # MSFT_NetFirewallRule ActiveStore: Enforced/Full=1, ProfileInactive/InactiveProfile=5.
+    # ProfileInactive is valid for Profile=Any rules only alongside an enforcing status
+    # (and Assert-OfflineProfilesEnabled separately requires all three profiles enabled).
+    # Empty, null, unknown, disabled, disallowed, or optimized-out statuses fail closed.
+    if ($null -eq $Rule -or $null -eq $Rule.EnforcementStatus) { return $false }
     $statuses = @($Rule.EnforcementStatus)
-    $statuses.Count -gt 0 -and @($statuses | Where-Object { [string]$_ -notin @('1', 'Full') }).Count -eq 0
+    if ($statuses.Count -eq 0) { return $false }
+    $enforcing = @('1', 'Full', 'Enforced')
+    $inactiveProfile = @('5', 'ProfileInactive', 'InactiveProfile')
+    $hasEnforcing = $false
+    foreach ($status in $statuses) {
+        if ($null -eq $status) { return $false }
+        $text = [string]$status
+        if ($text -cin $enforcing) {
+            $hasEnforcing = $true
+        } elseif ($text -cnotin $inactiveProfile) {
+            return $false
+        }
+    }
+    return $hasEnforcing
 }
 
 function Test-OfflineRuleSet {

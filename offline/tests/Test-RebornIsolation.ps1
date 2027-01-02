@@ -65,7 +65,10 @@ if (Test-OfflineProfilesEnabled -Profiles @([pscustomobject]@{ Name = 'Public'; 
 # Mock firewall cmdlets to exercise first-time creation and cleanup without touching Windows rules.
 $script:AddCalls = 0
 $script:FailAddAt = -1
+$script:MockEnforcementStatus = @('Full')
+$script:OnAddEnforcementStatus = $null
 $script:Removed = @()
+$script:RemovedEvents = @()
 $script:MockRules = @()
 function Test-IsAdministrator { $true }
 function Get-Process { param($Name); @() }
@@ -88,10 +91,11 @@ function New-NetFirewallRule {
         [string[]] $RemoteAddress, [string] $Enabled, [string] $LocalAddress, [string] $InterfaceAlias, [string] $InterfaceType, [string] $Service)
     $script:AddCalls++
     if ($script:FailAddAt -eq $script:AddCalls) { throw 'Injected add failure' }
+    $enforcement = if ($null -ne $script:OnAddEnforcementStatus) { & $script:OnAddEnforcementStatus $Name $script:AddCalls } else { $script:MockEnforcementStatus }
     $rule = [pscustomobject]@{
         Name = $Name; DisplayName = $DisplayName; Group = $Group; Program = $Program
         Direction = $Direction; Action = $Action; Profile = $Profile; Enabled = $Enabled
-        Protocol = $Protocol; RemoteAddress = $RemoteAddress; EnforcementStatus = @('Full')
+        Protocol = $Protocol; RemoteAddress = $RemoteAddress; EnforcementStatus = @($enforcement)
     }
     $script:MockRules += $rule
     $rule
@@ -119,7 +123,14 @@ function Get-NetFirewallServiceFilter { param($AssociatedNetFirewallRule); [pscu
 function Remove-NetFirewallRule {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline)] $InputObject)
-    process { $script:Removed += $InputObject.Name; $script:MockRules = @($script:MockRules | Where-Object Name -ne $InputObject.Name) }
+    process {
+        $script:Removed += $InputObject.Name
+        $script:RemovedEvents += [pscustomobject]@{
+            Name = $InputObject.Name
+            RemainingCanonicalCount = @($script:MockRules | Where-Object { $_.Group -eq $script:RuleGroup }).Count
+        }
+        $script:MockRules = @($script:MockRules | Where-Object Name -ne $InputObject.Name)
+    }
 }
 
 $mockPlan = @(Get-OfflineFirewallPlan -Paths (Get-OfflineAppPaths))
@@ -225,13 +236,111 @@ if (Test-OfflineProfilesEnabled $profiles) { throw 'Policy-disallowed local rule
 $profiles[0].AllowLocalFirewallRules = 'True'
 $profiles[0].DisabledInterfaceAliases = @('Ethernet')
 if (Test-OfflineProfilesEnabled $profiles) { throw 'Firewall-disabled interfaces must fail.' }
-foreach ($status in @($null, 'Invalid', 'LocalFirewallRulesDisallowed', 'InactiveProfile', 0, 16)) {
-    if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @($status) })) { throw 'Non-enforced rule accepted.' }
+$badStatuses = @($null, '', 'Invalid', 'LocalFirewallRulesDisallowed', 'Disabled', 'NotApplicable', 'OptimizedOut', 'RuleOptimizedOut', 0, 2, 16)
+foreach ($status in $badStatuses + @('ProfileInactive', 'InactiveProfile', [uint16]5)) {
+    if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @($status) })) { throw "Non-enforced rule accepted: $status" }
 }
-if (-not (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @([uint16]1) }))) { throw 'Full numeric enforcement should pass.' }
+if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @() })) { throw 'Empty enforcement status accepted.' }
+if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = $null })) { throw 'Null enforcement status accepted.' }
+if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @('ProfileInactive', 'InactiveProfile') })) {
+    throw 'ProfileInactive without Enforced must fail.'
+}
+foreach ($valid in @(
+    @('Enforced'), @('Full'), @([uint16]1), @('1'),
+    @('ProfileInactive', 'Enforced'), @('Enforced', 'ProfileInactive'),
+    @('InactiveProfile', 'Enforced'), @('ProfileInactive', 'Full'),
+    @([uint16]5, [uint16]1)
+)) {
+    if (-not (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = $valid }))) {
+        throw ("Valid enforcement status rejected: " + ($valid -join ','))
+    }
+}
+foreach ($bad in $badStatuses) {
+    if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @('Enforced', $bad) })) {
+        throw "Compound status with bad flag accepted: Enforced + $bad"
+    }
+    if (Test-OfflineRuleEnforced ([pscustomobject]@{ EnforcementStatus = @('ProfileInactive', 'Enforced', $bad) })) {
+        throw "Compound status with bad flag accepted: ProfileInactive + Enforced + $bad"
+    }
+}
 $script:MockRules[0].EnforcementStatus = @('LocalFirewallRulesDisallowed')
 if (Test-OfflineRuleSet -Rules $script:MockRules -Plan $otherPlan) { throw 'Matching but non-enforced rules must fail.' }
-'Effective policy checks passed: all profiles, local-rule policy, interface exclusions, and Full rule enforcement.'
+'Effective policy checks passed: all profiles, local-rule policy, interface exclusions, and Enforced/ProfileInactive validation.'
+
+# Recovery from pre-existing staged rules (matches real Windows ActiveStore [ProfileInactive, Enforced]).
+$script:MockEnforcementStatus = @('ProfileInactive', 'Enforced')
+$script:OnAddEnforcementStatus = $null
+$script:MockRules = @()
+$script:Removed = @()
+$script:RemovedEvents = @()
+$script:AddCalls = 0
+$script:FailAddAt = -1
+$stagedPlan = @($mockPlan | ForEach-Object {
+    $copy = $_ | Select-Object *
+    $copy.Name += '_Staged'
+    $copy.Group = $script:StagingGroup
+    $copy
+})
+foreach ($entry in $stagedPlan) { Add-OfflinePlannedRule $entry }
+$script:AddCalls = 0
+Invoke-OfflineRepairPlan -Plan $mockPlan | Out-Null
+if ($script:Removed.Count -ne $stagedPlan.Count) { throw 'Staged rules were not cleaned up after canonical promotion.' }
+foreach ($ev in $script:RemovedEvents) {
+    if ($ev.Name -like '*_Staged' -and $ev.RemainingCanonicalCount -ne $mockPlan.Count) {
+        throw 'Staged rule was removed before all canonical rules existed.'
+    }
+}
+if (-not (Test-OfflineRuleSet -Rules $script:MockRules -Plan $mockPlan) -or
+    @($script:MockRules | Where-Object Group -eq $script:StagingGroup).Count -ne 0) {
+    throw 'Recovery from full staged rule set did not produce the exact canonical rule set.'
+}
+Invoke-OfflineIsolation Status | Out-Null
+
+# Partial staged rule set recovery.
+$script:MockRules = @()
+$script:Removed = @()
+$script:RemovedEvents = @()
+foreach ($entry in $stagedPlan[0..1]) { Add-OfflinePlannedRule $entry }
+Invoke-OfflineRepairPlan -Plan $mockPlan | Out-Null
+if (-not (Test-OfflineRuleSet -Rules $script:MockRules -Plan $mockPlan) -or
+    @($script:MockRules | Where-Object Group -eq $script:StagingGroup).Count -ne 0) {
+    throw 'Recovery from partial staged rule set failed.'
+}
+Invoke-OfflineIsolation Status | Out-Null
+
+# Pre-existing staged rule missing Enforced or tampered Action must fail closed with zero mutations.
+$script:MockRules = @()
+foreach ($entry in $stagedPlan) { Add-OfflinePlannedRule $entry }
+$script:MockRules[0].EnforcementStatus = @('ProfileInactive')
+$before = $script:AddCalls
+$script:Removed = @()
+Expect-RepairRefusal { Invoke-OfflineRepairPlan -Plan $mockPlan }
+if ($script:AddCalls -ne $before -or $script:Removed.Count -ne 0) {
+    throw 'ProfileInactive-only staged rule must fail closed without mutating rules.'
+}
+$script:MockRules[0].EnforcementStatus = @('ProfileInactive', 'Enforced')
+$script:MockRules[0].Action = 'Allow'
+Expect-RepairRefusal { Invoke-OfflineRepairPlan -Plan $mockPlan }
+if ($script:AddCalls -ne $before -or $script:Removed.Count -ne 0) {
+    throw 'Tampered staged rule must fail closed without mutating rules.'
+}
+
+# Canonical promotion reporting RuleOptimizedOut or LocalFirewallRulesDisallowed must retain full staged block set.
+foreach ($badPromo in @(@('Enforced', 'RuleOptimizedOut'), @('LocalFirewallRulesDisallowed'))) {
+    $script:MockRules = @()
+    $script:Removed = @()
+    $script:OnAddEnforcementStatus = $null
+    foreach ($entry in $stagedPlan) { Add-OfflinePlannedRule $entry }
+    $script:OnAddEnforcementStatus = { param($name, $call) if ($name -notlike '*_Staged') { $badPromo } else { @('ProfileInactive', 'Enforced') } }
+    Expect-RepairRefusal { Invoke-OfflineRepairPlan -Plan $mockPlan }
+    $remainingStaged = @($script:MockRules | Where-Object Group -eq $script:StagingGroup)
+    if ($remainingStaged.Count -ne $stagedPlan.Count -or $script:Removed.Count -ne 0) {
+        throw "Bad canonical promotion status ($($badPromo -join ',')) removed staged protection."
+    }
+}
+$script:OnAddEnforcementStatus = $null
+$script:MockEnforcementStatus = @('Full')
+'Staged-rule recovery checks passed: full/partial recovery, ProfileInactive+Enforced, tampered/incomplete refusal, and fail-closed promotion.'
 
 function Get-Process { param($Name); [pscustomobject]@{ Path = 'C:\mock\eco.exe' } }
 Expect-RepairRefusal { Invoke-OfflineIsolation Disable }
@@ -239,7 +348,7 @@ function Get-Process { param($Name); [pscustomobject]@{ Path = $null } }
 Expect-RepairRefusal { Invoke-OfflineIsolation Disable }
 'Explicit uninstall refuses running or unidentifiable matching processes.'
 
-# Repair entrypoint execution-policy checks (no UAC or real firewall changes).
+# Repair entrypoint execution-policy and exit-code error-reporting checks (no UAC, no result files, no real firewall changes).
 $repairScript = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\Repair-Isolation.ps1'))
 $repairCmd = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\Repair Isolation.cmd'))
 $repairErrors = $null
@@ -261,7 +370,34 @@ if ($actualChildArgs -cne $expectedChildArgs) {
     throw "Unexpected elevated repair child arguments: $actualChildArgs"
 }
 
+$codeCases = @(
+    @{ Message = 'Administrator approval was not granted.'; Code = 10 },
+    @{ Message = 'Required application executable was not found: E:\eco.exe'; Code = 11 },
+    @{ Message = 'Symbolic links and reparse points are not supported: E:\eco'; Code = 11 },
+    @{ Message = 'Client integrity mismatch: eco.exe.'; Code = 12 },
+    @{ Message = 'Every Windows Firewall profile must already be enabled.'; Code = 13 },
+    @{ Message = 'An earlier staged repair has been changed.'; Code = 14 },
+    @{ Message = 'Conflicting firewall rule name. No rules were changed.'; Code = 14 },
+    @{ Message = 'Staged repair did not become effective.'; Code = 15 },
+    @{ Message = 'Final isolation verification failed.'; Code = 15 },
+    @{ Message = 'Unexpected failure.'; Code = 1 }
+)
+foreach ($case in $codeCases) {
+    $actual = Get-OfflineRepairExitCode -Message $case.Message
+    if ($actual -ne $case.Code) {
+        throw "Expected exit code $($case.Code) for '$($case.Message)', got $actual."
+    }
+}
+foreach ($code in @(0, 1, 10, 11, 12, 13, 14, 15, 99)) {
+    $msg = Get-OfflineRepairExitMessage -ExitCode $code
+    if ([string]::IsNullOrWhiteSpace($msg)) { throw "Empty repair exit message for code $code." }
+    if ($code -ne 0 -and $msg -notmatch "exit code $code") {
+        throw "Exit message for code $code must name its exit code: $msg"
+    }
+}
+
 $script:CapturedElevation = $null
+$script:MockElevatedExitCode = 0
 function Test-OfflineAdministrator { $false }
 function Start-Process {
     param([string] $FilePath, [string] $ArgumentList, [string] $Verb, [switch] $Wait, [switch] $PassThru)
@@ -269,15 +405,37 @@ function Start-Process {
         FilePath = $FilePath; ArgumentList = $ArgumentList; Verb = $Verb
         Wait = $Wait.IsPresent; PassThru = $PassThru.IsPresent
     }
-    [pscustomobject]@{ ExitCode = 0 }
+    [pscustomobject]@{ ExitCode = $script:MockElevatedExitCode }
 }
-$repairExit = Invoke-OfflineRepairEntry -SelfPath $repairScript
+
 $expectedElevatedArgs = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $repairScript + '" -Elevated'
-if ($repairExit -ne 0 -or -not $script:CapturedElevation -or
+
+# Success path: preserves RunAs/RemoteSigned with no result file and outputs confirmation.
+$script:MockElevatedExitCode = 0
+$repairOut = @(Invoke-OfflineRepairEntry -SelfPath $repairScript)
+if (-not $script:CapturedElevation -or
     $script:CapturedElevation.Verb -cne 'RunAs' -or
     -not $script:CapturedElevation.Wait -or
     -not $script:CapturedElevation.PassThru -or
     $script:CapturedElevation.ArgumentList -cne $expectedElevatedArgs) {
-    throw 'Elevated repair child invocation did not preserve RunAs and process-only RemoteSigned.'
+    throw 'Elevated repair child invocation did not preserve exact RunAs and RemoteSigned arguments.'
 }
-'Repair entrypoint checks passed: cmd and elevated child use process-only RemoteSigned.'
+if (($repairOut -join ' ') -notmatch 'Offline isolation repaired and verified\.') {
+    throw 'Elevated repair success message was not surfaced.'
+}
+
+# Known elevated failure exit codes: surface clear static messages without writing files.
+foreach ($case in @(
+    @{ Code = 15; Pattern = 'ActiveStore firewall rule enforcement' },
+    @{ Code = 12; Pattern = 'Client integrity verification' },
+    @{ Code = 1;  Pattern = 'exit code 1' }
+)) {
+    $script:MockElevatedExitCode = $case.Code
+    $capturedErrors = @()
+    $repairExit = Invoke-OfflineRepairEntry -SelfPath $repairScript -ErrorAction SilentlyContinue -ErrorVariable capturedErrors
+    $errorText = ($capturedErrors | ForEach-Object { $_.Exception.Message }) -join ' '
+    if ($repairExit -ne $case.Code -or $errorText -notmatch $case.Pattern) {
+        throw "Elevated exit code $($case.Code) did not surface expected message: [$errorText]"
+    }
+}
+'Repair entrypoint checks passed: cmd and elevated child use process-only RemoteSigned and safe exit codes.'
